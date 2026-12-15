@@ -964,7 +964,15 @@
     $("btnLayers").onclick = openSheet;
     $("btnCloseSheet").onclick = closeSheet;
     $("sheetBackdrop").onclick = closeSheet;
-    $("btnLocate").onclick = startGPS;
+    $("btnLocate").onclick = () => {
+      if (S.pos) {
+        S.follow = true;
+        map.setView([S.pos.lat, S.pos.lon], Math.max(map.getZoom(), 14), { animate: true });
+        toast("Centered on your position.");
+      } else {
+        startGPS();
+      }
+    };
     $("btnSetLoc").onclick = () => {
       S.armSetLoc = !S.armSetLoc;
       $("btnSetLoc").classList.toggle("on", S.armSetLoc);

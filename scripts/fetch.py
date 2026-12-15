@@ -334,12 +334,21 @@ def build_feed(regions, areas):
     # source because the selector swaps between them.
     alerts.sort(key=lambda a: (order.get(a.get("area"), 999), -a.get("t", 0)))
     seen = set()
+    spots = set()
     deduped = []
     for a in alerts:
         key = (a["kind"], a["id"]) if a["kind"] != "police" else (a["src"], a["id"])
         if key in seen:
             continue
+        # Waze often carries two reports of the same pothole, hazard or jam a
+        # few metres apart. Two traffic pins stacked on one spot is noise, so
+        # keep only the first (freshest) one per spot and class.
+        spot = (a["kind"], a.get("cls"), a.get("sub"),
+                round(a["lat"], 4), round(a["lon"], 4))
+        if a["kind"] != "police" and spot in spots:
+            continue
         seen.add(key)
+        spots.add(spot)
         deduped.append(a)
 
     return {

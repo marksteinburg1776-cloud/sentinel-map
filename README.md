@@ -1,5 +1,7 @@
 # Sentinel Map
 
+**Live map: <https://marksteinburg1776-cloud.github.io/sentinel-map/>**
+
 A full-screen live map for a car browser (built for a 2020 Tesla Model 3): police
 reports, speed and red-light cameras, and traffic incidents, with a pill for every
 alert inside a three-mile radius and an arrow pointing at each pin.
