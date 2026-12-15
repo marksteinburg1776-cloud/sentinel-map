@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070b10">
+<title>Sentinel Map</title>
+<link rel="stylesheet" href="assets/leaflet/leaflet.css">
+<link rel="stylesheet" href="css/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%230b1118'/%3E%3Cpath d='M16 5l8 4v7c0 5-3.5 9-8 11-4.5-2-8-6-8-11V9z' fill='%2338bdf8'/%3E%3Ccircle cx='16' cy='15' r='3' fill='%230b1118'/%3E%3C/svg%3E">
+</head>
+<body>
+<div id="map" aria-label="Live traffic and police map"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 32 32"><path d="M16 3l10 5v8c0 6-4.4 10.8-10 13-5.6-2.2-10-7-10-13V8z" fill="currentColor"/><circle cx="16" cy="14" r="3.6" fill="#0b1118"/></svg>
+    </div>
+    <div class="brand-text">
+      <div class="brand-name">Sentinel Map</div>
+      <div class="brand-sub"><span id="liveDot" class="live-dot"></span><span id="liveText">connecting…</span></div>
+    </div>
+  </div>
+
+  <div class="counts" id="counts">
+    <button class="count police" data-jump="police" type="button"><span id="countPolice">0</span><small>police</small></button>
+    <button class="count traffic" data-jump="traffic" type="button"><span id="countTraffic">0</span><small>traffic</small></button>
+    <button class="count cam" data-jump="cameras" type="button"><span id="countCams">0</span><small>cameras</small></button>
+  </div>
+
+  <div class="top-actions">
+    <button id="btnLayers" class="icon-btn" type="button" title="Layers and sources" aria-label="Layers and sources">
+      <svg viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5zm-9 9l9 5 9-5M3 16l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="btnLocate" class="icon-btn" type="button" title="Use GPS" aria-label="Use GPS">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2v3.2M12 18.8V22M2 12h3.2M18.8 12H22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    </button>
+    <button id="btnNight" class="icon-btn" type="button" title="Day / night map" aria-label="Day or night map">
+      <svg viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 019.5 4 8.5 8.5 0 1020 14.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="btnFull" class="icon-btn" type="button" title="Fullscreen" aria-label="Fullscreen">
+      <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="zoom-stack">
+  <button id="zoomIn" type="button" aria-label="Zoom in">+</button>
+  <button id="zoomOut" type="button" aria-label="Zoom out">−</button>
+</div>
+
+<aside id="pillTray" class="pill-tray" aria-live="polite"></aside>
+
+<section id="locCard" class="loc-card">
+  <div class="loc-main">
+    <div class="loc-icon" id="locIcon">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
+    </div>
+    <div class="loc-text">
+      <div id="locTitle">Locating…</div>
+      <div id="locSub" class="muted">Allow location, or tap Set location</div>
+    </div>
+  </div>
+  <div class="loc-actions">
+    <button id="btnSetLoc" class="ghost-btn" type="button">Set location</button>
+    <button id="btnDemo" class="ghost-btn" type="button" title="Simulate a drive to test alerts">Demo drive</button>
+  </div>
+</section>
+
+<div id="coverageBanner" class="coverage-banner" hidden>
+  <div><strong>No live feed here.</strong> <span id="coverageText"></span></div>
+  <a id="coverageLink" href="#" target="_blank" rel="noopener">Add this area</a>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<div id="sheetBackdrop" class="sheet-backdrop" hidden></div>
+<section id="sheet" class="sheet" hidden aria-label="Layers and sources">
+  <div class="sheet-head">
+    <div>
+      <div class="sheet-title">Layers &amp; sources</div>
+      <div class="sheet-sub">Tap to change what the map shows</div>
+    </div>
+    <button id="btnCloseSheet" class="icon-btn" type="button" aria-label="Close">✕</button>
+  </div>
+
+  <div class="sheet-body">
+    <div class="group">
+      <div class="group-title">Police source <span class="hint">one at a time</span></div>
+      <div class="seg" id="policeSource" role="radiogroup">
+        <button type="button" data-src="trafficjson" role="radio">
+          <b>Traffic.json</b><small>Waze RT · single viewport</small>
+        </button>
+        <button type="button" data-src="wzsabre" role="radio">
+          <b>wzSabre</b><small>Waze RT · 5-ring detail</small>
+        </button>
+      </div>
+      <p class="note" id="policeSourceNote"></p>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Show on map</div>
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="tgPolice" checked><span class="dot police"></span>Police</label>
+        <label class="toggle"><input type="checkbox" id="tgTraffic" checked><span class="dot traffic"></span>Traffic</label>
+        <label class="toggle"><input type="checkbox" id="tgSpeed" checked><span class="dot speed"></span>Speed cameras</label>
+        <label class="toggle"><input type="checkbox" id="tgRed" checked><span class="dot red"></span>Red-light cameras</label>
+        <label class="toggle"><input type="checkbox" id="tgCoverage"><span class="dot cover"></span>Coverage areas</label>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Alert radius</div>
+      <div class="seg small" id="radiusSeg">
+        <button type="button" data-mi="3">3 mi</button>
+        <button type="button" data-mi="5">5 mi</button>
+        <button type="button" data-mi="8">8 mi</button>
+      </div>
+      <label class="toggle sound"><input type="checkbox" id="tgSound" checked><span class="dot sound"></span>Chime when police enters range</label>
+      <label class="toggle sound"><input type="checkbox" id="tgVoice"><span class="dot voice"></span>Speak police alerts</label>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Sources</div>
+      <ul class="sources">
+        <li><b>Traffic.json</b><span>Waze realtime app protocol (RT), anonymous session. One broad MapDisplayed viewport per region.</span><em class="ok">live</em></li>
+        <li><b>wzSabre</b><span>Waze RT via the wzSabre / highway-radar-sabre-plus recipe: five shrinking viewports, merged deltas.</span><em class="ok">live</em></li>
+        <li><b>Waze traffic</b><span>Accidents, hazards, jams and closures from the same Waze feed; each pin keeps its reporting source.</span><em class="ok">live</em></li>
+        <li><b>ExCam cameras</b><span>wzSabre's free world camera database, US subset (~12k speed and red-light cameras).</span><em class="ok">live</em></li>
+        <li><b>Apple Maps</b><span>Checked maps.apple.com. Apple has no public feed for community speed checks; MapKit requires an Apple developer JWT. Not included.</span><em class="no">unavailable</em></li>
+        <li><b>Google Maps</b><span>No free incidents/traffic API; the traffic layer needs a billed Maps JavaScript key. Not included.</span><em class="no">unavailable</em></li>
+      </ul>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Coverage</div>
+      <p class="note" id="coverageInfo"></p>
+      <a class="link-btn" id="requestArea" href="https://github.com/" target="_blank" rel="noopener">Request coverage for my location</a>
+      <a class="link-btn" id="editRegions" href="https://github.com/" target="_blank" rel="noopener">Add or move a coverage city</a>
+      <p class="note">The home tier (Monroe and the surrounding corridor) refreshes on every pass. Every other US metro rotates through the same pass and comes back about once an hour — Waze rate-limits its realtime endpoint, so the fetcher paces itself. Anywhere else: tap <b>Request coverage</b>, the bot fetches that point once and it joins the live feed.</p>
+    </div>
+
+    <div class="group">
+      <div class="group-title">About the data</div>
+      <p class="note">
+        The Waze RT hosts send no CORS headers, and Waze's public live-map endpoint returns 403 at Google's edge,
+        so the browser cannot call Waze directly. A GitHub Action refreshes <code>data/feed.json</code> in the
+        background (home corridor every pass, the rest of the US on a rotating schedule).
+        Police and traffic pins are crowd reports — treat them as hints, not guarantees. Cameras come from ExCam and
+        are only as accurate as that community database.
+      </p>
+      <p class="note privacy">Privacy: the action holds one anonymous Waze account; Waze caps registrations per device per day.
+        Positions sent to Waze are jittered by up to 500 m. No personal account, no tracking pixels, no analytics.</p>
+    </div>
+  </div>
+</section>
+
+<script src="assets/leaflet/leaflet.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,85 @@
+name: refresh feed
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      lat:
+        description: "Optional latitude to fetch right now"
+        required: false
+      lon:
+        description: "Optional longitude to fetch right now"
+        required: false
+      label:
+        description: "Label for that one-off area"
+        required: false
+        default: "Requested area"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: sentinel-refresh
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore Waze session and camera cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            state
+            data/cameras-us.json
+          key: sentinel-state-${{ github.run_id }}
+          restore-keys: |
+            sentinel-state-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch Waze + cameras
+        env:
+          AREA_BUDGET: "12"
+        run: |
+          if [ -n "${{ inputs.lat }}" ] && [ -n "${{ inputs.lon }}" ]; then
+            python scripts/fetch.py --area "${{ inputs.lat }},${{ inputs.lon }},${{ inputs.label }}"
+          else
+            python scripts/fetch.py
+          fi
+
+      - name: Stage the site
+        run: |
+          mkdir -p _site
+          cp -r index.html css js assets data _site/
+          touch _site/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Save Waze session and camera cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            state
+            data/cameras-us.json
+          key: sentinel-state-${{ github.run_id }}
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

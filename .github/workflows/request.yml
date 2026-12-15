@@ -1,0 +1,100 @@
+name: coverage request
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: sentinel-request
+  cancel-in-progress: false
+
+jobs:
+  request:
+    if: contains(github.event.issue.title, 'Coverage request')
+    runs-on: ubuntu-latest
+    outputs:
+      lat: ${{ steps.parse.outputs.lat }}
+      lon: ${{ steps.parse.outputs.lon }}
+      label: ${{ steps.parse.outputs.label }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read the coordinates from the issue
+        id: parse
+        env:
+          BODY: ${{ github.event.issue.body }}
+        run: python scripts/parse_issue.py
+
+      - name: Fail without coordinates
+        if: steps.parse.outputs.lat == '' || steps.parse.outputs.lon == ''
+        run: |
+          echo "Issue has no lat/lon lines; use the Request coverage button in the app."
+          exit 1
+
+      - name: Restore Waze session and camera cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            state
+            data/cameras-us.json
+          key: sentinel-state-${{ github.run_id }}
+          restore-keys: |
+            sentinel-state-
+
+      - name: Fetch the requested area
+        env:
+          AREA_LAT: ${{ steps.parse.outputs.lat }}
+          AREA_LON: ${{ steps.parse.outputs.lon }}
+          AREA_LABEL: ${{ steps.parse.outputs.label }}
+        run: python scripts/fetch.py --area "$AREA_LAT,$AREA_LON,$AREA_LABEL"
+
+      - name: Stage the site
+        run: |
+          mkdir -p _site
+          cp -r index.html css js assets data _site/
+          touch _site/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Save Waze session and camera cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            state
+            data/cameras-us.json
+          key: sentinel-state-${{ github.run_id }}
+
+      - name: Comment and close
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ github.event.issue.number }}
+          LABEL: ${{ steps.parse.outputs.label }}
+        run: |
+          gh label create coverage --color "1d76db" --description "Coverage requests from the map" 2>/dev/null || true
+          gh issue comment "$ISSUE" --body "Coverage added for **$LABEL**. The next live feed includes it — open the map and it will show up within a few minutes."
+          gh issue edit "$ISSUE" --add-label coverage || true
+          gh issue close "$ISSUE" --reason completed || true
+
+  deploy:
+    needs: request
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

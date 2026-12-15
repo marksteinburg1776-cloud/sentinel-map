@@ -1,0 +1,14 @@
+# Waze anonymous account + area state (never publish this)
+state/
+# Large generated camera database; the Action caches it instead of committing
+data/cameras-us.json
+# Python
+__pycache__/
+*.pyc
+# OS
+.DS_Store
+Thumbs.db
+
+# unrelated local project (not part of this site)
+V1Tesla/
+
