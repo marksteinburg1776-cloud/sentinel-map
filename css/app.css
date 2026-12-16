@@ -172,6 +172,7 @@ button { font-family: inherit; }
 
 .pill {
   position: relative;
+  flex: 0 0 auto;
   display: flex;
   gap: 12px;
   align-items: flex-start;
@@ -318,6 +319,46 @@ button { font-family: inherit; }
   border-bottom: 1px solid rgba(252, 211, 77, 0.5);
 }
 .coverage-banner[hidden] { display: none; }
+body.has-banner .source-status { bottom: 84px; }
+
+/* ---------------------------------------------------- source status pills */
+.source-status {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 855;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: none;
+}
+.source-status:empty { display: none; }
+.src-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px 7px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
+  font-size: 11.5px;
+  line-height: 1;
+  color: var(--muted);
+  white-space: nowrap;
+  pointer-events: auto;
+}
+.src-chip i {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--traffic);
+  flex: 0 0 auto;
+}
+.src-chip.ok i { background: var(--ok); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.14); }
+.src-chip.warn i { background: var(--traffic); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.14); }
+.src-chip.off i { background: var(--red); box-shadow: 0 0 0 4px rgba(240, 82, 82, 0.14); }
+.src-chip b { color: var(--text); font-weight: 700; font-size: 12px; }
 
 /* --------------------------------------------------------------- sheet */
 .sheet-backdrop {
@@ -361,6 +402,7 @@ button { font-family: inherit; }
 .note code { color: #b8d4ef; background: rgba(148, 180, 214, 0.1); padding: 1px 4px; border-radius: 4px; }
 
 .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#sourceSeg { grid-template-columns: 1fr; gap: 6px; }
 .seg.small { grid-template-columns: repeat(2, 1fr); }
 .seg button {
   padding: 12px 12px;
@@ -540,6 +582,14 @@ button { font-family: inherit; }
     bottom: 132px;
     max-height: 42vh;
   }
+  .source-status {
+    top: calc(var(--topbar-h) + 8px);
+    left: 10px;
+    right: auto;
+    bottom: auto;
+    align-items: flex-start;
+  }
+  body.has-banner .source-status { bottom: auto; }
   .loc-card { left: 10px; right: 10px; width: auto; bottom: 10px; }
   .loc-actions .ghost-btn { font-size: 12.5px; }
   .zoom-stack { top: auto; bottom: 230px; }

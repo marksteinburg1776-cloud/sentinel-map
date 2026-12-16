@@ -7,6 +7,7 @@
 
      wzsabre      five shrinking viewports around the spot (denser catch)
      trafficjson  one viewport around the spot (the Traffic.json recipe)
+     gmaps        unofficial Google Maps traffic-tile reader (traffic only)
 
    Nothing is scheduled or pre-fetched for cities. No visitor = no requests.
 
@@ -25,6 +26,8 @@ const PROTOCOL_VERSION = 234;
 const HOST = "rt-xlb-am.waze.com";
 const RADIUS_MI = 5;
 const MAX_ALERTS = 150;
+const GMAPS_MAX_ALERTS = 40;
+const GMAPS_ZOOM = 12;
 const UPSTREAM_TIMEOUT_MS = 30000;
 const QUERY_DELAY_MS = 350;
 const MAX_AGE_MS = {
@@ -817,6 +820,355 @@ async function fetchWaze(lat, lon, src, env) {
   }
 }
 
+/* ------------------------------------------- unofficial Google Maps source ---
+
+   Google publishes no free public traffic-incident API, so this reads what the
+   Google Maps website itself renders for its "Live traffic" layer: raster PNG
+   map tiles with traffic speed colours baked into the roads and incident
+   markers (such as the red no-entry closure icon) drawn inside the tiles.
+   Tiles covering the 5-mile circle are fetched on demand, decoded, and turned
+   into traffic alerts:
+
+     - compact round red blobs with a white core  -> GMAPS_INCIDENT (Google icon)
+     - red (slow) / amber (moderate) road pixels  -> GMAPS_HEAVY / GMAPS_SLOW
+       grouped into ~24 px map cells (~0.5 mi)
+
+   Traffic only: the Google Maps website exposes no police reports, street
+   names, report times or vote counts here. This connector is unofficial, can
+   break whenever Google changes its tiles, and may be rate-limited. */
+
+const GMAPS_TILE_URL =
+  "https://www.google.com/maps/vt/pb=!1m4!1m3!1i{z}!2i{x}!3i{y}!2m3!1e0!2sm!3i807574334!" +
+  "2m9!1e2!2straffic!3i999999!4m2!1sincidents!2s1!4m2!1sincidents_text!2s1!3m8!2sen!3sus!" +
+  "5e1105!12m4!1e68!2m2!1sset!2sRoadmap!4e0!5m1!1e0";
+
+const GMAPS_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+  "Accept": "image/png,image/*;q=0.8,*/*;q=0.5",
+  "Referer": "https://www.google.com/maps/",
+};
+
+function googleTrafficTileUrl(x, y, z) {
+  return GMAPS_TILE_URL.replace("{z}", z).replace("{x}", x).replace("{y}", y);
+}
+
+function lonLatToTileFloat(lat, lon, z) {
+  const n = 2 ** z;
+  const latR = (lat * Math.PI) / 180;
+  return {
+    x: ((lon + 180) / 360) * n,
+    y: ((1 - Math.log(Math.tan(latR) + 1 / Math.cos(latR)) / Math.PI) / 2) * n,
+  };
+}
+
+function tileFloatToLatLon(x, y, z) {
+  const n = 2 ** z;
+  return {
+    lat: (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI,
+    lon: (x / n) * 360 - 180,
+  };
+}
+
+function googleTrafficTiles(lat, lon, z) {
+  const n = 2 ** z;
+  const dLat = RADIUS_MI / 69.0;
+  const dLon = dLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const nw = lonLatToTileFloat(lat + dLat, lon - dLon, z);
+  const se = lonLatToTileFloat(lat - dLat, lon + dLon, z);
+  const x0 = Math.max(0, Math.floor(nw.x));
+  const x1 = Math.min(n - 1, Math.floor(se.x));
+  const y0 = Math.max(0, Math.floor(nw.y));
+  const y1 = Math.min(n - 1, Math.floor(se.y));
+  const tileMi = (24901 * Math.cos((lat * Math.PI) / 180)) / n;
+  const reach = RADIUS_MI + tileMi * 0.75;
+  const tiles = [];
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const c = tileFloatToLatLon(x + 0.5, y + 0.5, z);
+      if (haversineMi(lat, lon, c.lat, c.lon) <= reach) tiles.push({ x, y, z });
+    }
+  }
+  return tiles;
+}
+
+function inflateZlib(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+  return new Response(stream).arrayBuffer().then((ab) => new Uint8Array(ab));
+}
+
+// 8-bit PNG reader for Google's tiles (palette, RGB or RGBA, non-interlaced).
+async function decodeTrafficTilePng(buf) {
+  if (buf.length < 33 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
+    throw new Error("not a PNG tile");
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let off = 8, w = 0, h = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  let plte = null, trns = null;
+  const idat = [];
+  let idatLen = 0;
+  while (off + 12 <= buf.length) {
+    const len = dv.getUint32(off);
+    const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+    const start = off + 8;
+    if (start + len > buf.length) break;
+    if (type === "IHDR") {
+      w = dv.getUint32(start); h = dv.getUint32(start + 4);
+      bitDepth = buf[start + 8]; colorType = buf[start + 9]; interlace = buf[start + 12];
+    } else if (type === "PLTE") plte = buf.subarray(start, start + len);
+    else if (type === "tRNS") trns = buf.subarray(start, start + len);
+    else if (type === "IDAT") { idat.push(buf.subarray(start, start + len)); idatLen += len; }
+    else if (type === "IEND") break;
+    off = start + len + 4;
+  }
+  if (bitDepth !== 8 || interlace !== 0) throw new Error("unsupported PNG depth/interlace");
+  const ch = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 3 ? 1 : 0;
+  if (!ch || !w || !h || w > 1024 || h > 1024) throw new Error("unsupported PNG colour type " + colorType);
+  const z = new Uint8Array(idatLen);
+  let zo = 0;
+  for (const part of idat) { z.set(part, zo); zo += part.length; }
+  const inflated = await inflateZlib(z);
+  const stride = w * ch;
+  if (inflated.length < (stride + 1) * h) throw new Error("truncated PNG tile");
+  const rows = new Uint8Array(stride * h);
+  const prev = new Uint8Array(stride);
+  let p = 0;
+  for (let y = 0; y < h; y++) {
+    const ft = inflated[p++];
+    const cur = rows.subarray(y * stride, (y + 1) * stride);
+    for (let i = 0; i < stride; i++) {
+      const a = i >= ch ? cur[i - ch] : 0;
+      const b = prev[i];
+      const c = i >= ch ? prev[i - ch] : 0;
+      let v = inflated[p++];
+      if (ft === 1) v = (v + a) & 255;
+      else if (ft === 2) v = (v + b) & 255;
+      else if (ft === 3) v = (v + ((a + b) >> 1)) & 255;
+      else if (ft === 4) {
+        const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+        v = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+      }
+      cur[i] = v;
+    }
+    prev.set(cur);
+  }
+  const data = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    const o = i * 4;
+    if (colorType === 3) {
+      const pi = rows[i];
+      if (plte && pi * 3 + 2 < plte.length) {
+        data[o] = plte[pi * 3]; data[o + 1] = plte[pi * 3 + 1]; data[o + 2] = plte[pi * 3 + 2];
+      }
+      data[o + 3] = trns && pi < trns.length ? trns[pi] : 255;
+    } else if (colorType === 6) {
+      data[o] = rows[i * 4]; data[o + 1] = rows[i * 4 + 1]; data[o + 2] = rows[i * 4 + 2]; data[o + 3] = rows[i * 4 + 3];
+    } else {
+      data[o] = rows[i * 3]; data[o + 1] = rows[i * 3 + 1]; data[o + 2] = rows[i * 3 + 2]; data[o + 3] = 255;
+    }
+  }
+  return { w, h, data };
+}
+
+// 0 = not traffic, 1 = green (flowing), 2 = amber (moderate), 3 = red, 4 = dark red.
+function trafficColorClass(r, g, b) {
+  if (r >= 180 && g <= 95 && b <= 95) return (r <= 215 && g <= 60) ? 4 : 3;
+  if (r >= 215 && g >= 140 && g <= 222 && b <= 110) return 2;
+  if (g >= 135 && r <= 130 && b >= 70 && b <= 200 && g >= r + 60) return 1;
+  return 0;
+}
+
+function analyzeGoogleTile(img, tile, z, out) {
+  const { w: W, h: H, data } = img;
+  const N = W * H;
+  const cls = new Uint8Array(N);
+  const white = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    const o = i * 4;
+    if (data[o + 3] < 128) continue;
+    const r = data[o], g = data[o + 1], b = data[o + 2];
+    cls[i] = trafficColorClass(r, g, b);
+    if (r >= 225 && g >= 225 && b >= 225) white[i] = 1;
+  }
+
+  // Incident icons: compact round red blobs with a white symbol/core.
+  const iconMask = new Uint8Array(N);
+  const seen = new Uint8Array(N);
+  const stack = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    if (cls[i] < 3 || seen[i]) continue;
+    let top = 0;
+    stack[top++] = i; seen[i] = 1;
+    let n = 0, sx = 0, sy = 0, minx = W, maxx = -1, miny = H, maxy = -1;
+    while (top) {
+      const q = stack[--top];
+      const x = q % W, y = (q / W) | 0;
+      n++; sx += x; sy += y;
+      if (x < minx) minx = x; if (x > maxx) maxx = x;
+      if (y < miny) miny = y; if (y > maxy) maxy = y;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+          const j = ny * W + nx;
+          if (cls[j] >= 3 && !seen[j]) { seen[j] = 1; stack[top++] = j; }
+        }
+      }
+    }
+    const bw = maxx - minx + 1, bh = maxy - miny + 1;
+    if (minx <= 0 || miny <= 0 || maxx >= W - 1 || maxy >= H - 1) continue;
+    if (bw < 10 || bh < 10 || bw > 24 || bh > 24 || Math.abs(bw - bh) > 5) continue;
+    if (n < 45 || n / (bw * bh) < 0.42) continue;
+    const ccx = Math.round(sx / n), ccy = Math.round(sy / n);
+    const rx = Math.max(3, Math.floor(bw / 3)), ry = Math.max(3, Math.floor(bh / 3));
+    let whiteCore = 0;
+    for (let y = Math.max(miny, ccy - ry); y <= Math.min(maxy, ccy + ry); y++) {
+      for (let x = Math.max(minx, ccx - rx); x <= Math.min(maxx, ccx + rx); x++) {
+        const j = y * W + x;
+        if (cls[j] < 3 && white[j]) whiteCore++;
+      }
+    }
+    if (whiteCore < 5) continue;
+    for (let y = Math.max(0, miny - 1); y <= Math.min(H - 1, maxy + 1); y++) {
+      for (let x = Math.max(0, minx - 1); x <= Math.min(W - 1, maxx + 1); x++) iconMask[y * W + x] = 1;
+    }
+    const px = sx / n, py = sy / n;
+    const ll = tileFloatToLatLon((tile.x * 256 + px) / 256, (tile.y * 256 + py) / 256, z);
+    out.icons.push({ lat: ll.lat, lon: ll.lon, tileX: tile.x, tileY: tile.y, px, py });
+  }
+
+  // Traffic flow: group slow (red) / moderate (amber) road pixels into cells.
+  const CELL = 24;
+  for (let cy = 0; cy < H; cy += CELL) {
+    for (let cx = 0; cx < W; cx += CELL) {
+      let red = 0, amber = 0, sx = 0, sy = 0;
+      const xEnd = Math.min(W, cx + CELL), yEnd = Math.min(H, cy + CELL);
+      for (let y = cy; y < yEnd; y++) {
+        for (let x = cx; x < xEnd; x++) {
+          const j = y * W + x;
+          if (iconMask[j]) continue;
+          const c = cls[j];
+          if (c >= 3) { red++; sx += x; sy += y; }
+          else if (c === 2) { amber++; sx += x; sy += y; }
+        }
+      }
+      if (red < 10 && amber < 16) continue;
+      const total = red + amber;
+      const px = sx / total, py = sy / total;
+      const gx = tile.x * 256 + px, gy = tile.y * 256 + py;
+      const ll = tileFloatToLatLon(gx / 256, gy / 256, z);
+      out.flows.push({
+        heavy: red >= 10,
+        lat: ll.lat, lon: ll.lon,
+        score: red * 3 + amber,
+        gcx: Math.floor(gx / CELL), gcy: Math.floor(gy / CELL), z,
+      });
+    }
+  }
+}
+
+async function fetchGoogleTile(tile) {
+  const url = googleTrafficTileUrl(tile.x, tile.y, tile.z);
+  let cache = null;
+  try {
+    if (typeof caches !== "undefined" && caches.default) cache = caches.default;
+  } catch (e) { /* no cache */ }
+  if (cache) {
+    try {
+      const hit = await cache.match(url);
+      if (hit) return new Uint8Array(await hit.arrayBuffer());
+    } catch (e) { /* fall through to network */ }
+  }
+  const res = await fetch(url, { headers: GMAPS_HEADERS, signal: timeoutSignal(15000) });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const ct = res.headers.get("content-type") || "";
+  if (!/image\/png/i.test(ct)) throw new Error("unexpected content-type " + ct);
+  const buf = await res.arrayBuffer();
+  if (cache) {
+    try {
+      await cache.put(url, new Response(buf.slice(0), {
+        headers: { "content-type": "image/png", "cache-control": "public, max-age=60" },
+      }));
+    } catch (e) { /* caching is best-effort */ }
+  }
+  return new Uint8Array(buf);
+}
+
+function googleMapAlert(id, cls, lat, lon, now) {
+  return {
+    id,
+    kind: "traffic",
+    cls,
+    sub: cls,
+    lat: Math.round(lat * 1e6) / 1e6,
+    lon: Math.round(lon * 1e6) / 1e6,
+    bearing: 0,
+    t: now,
+    thumbs: 0,
+    street: "",
+    city: "",
+    reporter: "Google Maps traffic",
+    src: "gmaps",
+  };
+}
+
+async function fetchGoogleTraffic(lat, lon) {
+  const z = GMAPS_ZOOM;
+  const tiles = googleTrafficTiles(lat, lon, z);
+  if (!tiles.length) throw new WazeError("google traffic: no tiles cover this position");
+  const now = Date.now();
+  const raw = { icons: [], flows: [] };
+  const failures = [];
+  const results = await Promise.all(tiles.map(async (tile) => {
+    try {
+      const buf = await fetchGoogleTile(tile);
+      const img = await decodeTrafficTilePng(buf);
+      return { tile, img };
+    } catch (e) {
+      failures.push("tile " + tile.x + "," + tile.y + ": " + ((e && e.message) || String(e)));
+      return null;
+    }
+  }));
+  let okTiles = 0;
+  for (const r of results) {
+    if (!r) continue;
+    okTiles++;
+    analyzeGoogleTile(r.img, r.tile, z, raw);
+  }
+  if (!okTiles) throw new WazeError("google traffic tiles failed (" + (failures[0] || "no response") + ")");
+
+  // Keep icons first, then the worst slow stretches, one alert per 0.62 mi.
+  const kept = [];
+  raw.icons.sort((a, b) => a.tileY - b.tileY || a.tileX - b.tileX || a.py - b.py);
+  for (const ic of raw.icons) {
+    if (kept.length >= GMAPS_MAX_ALERTS) break;
+    if (haversineMi(lat, lon, ic.lat, ic.lon) > RADIUS_MI + 0.01) continue;
+    if (kept.some((k) => haversineMi(k.lat, k.lon, ic.lat, ic.lon) < 0.12)) continue;
+    const id = "g-inc-" + z + "-" + ic.tileX + "-" + ic.tileY + "-" + Math.round(ic.px / 8) + "-" + Math.round(ic.py / 8);
+    kept.push({ lat: ic.lat, lon: ic.lon, alert: googleMapAlert(id, "GMAPS_INCIDENT", ic.lat, ic.lon, now) });
+  }
+  raw.flows.sort((a, b) => (Number(b.heavy) - Number(a.heavy)) || (b.score - a.score));
+  for (const f of raw.flows) {
+    if (kept.length >= GMAPS_MAX_ALERTS) break;
+    if (haversineMi(lat, lon, f.lat, f.lon) > RADIUS_MI + 0.01) continue;
+    if (kept.some((k) => haversineMi(k.lat, k.lon, f.lat, f.lon) < 0.62)) continue;
+    const cls = f.heavy ? "GMAPS_HEAVY" : "GMAPS_SLOW";
+    const id = "g-" + (f.heavy ? "heavy" : "slow") + "-" + f.z + "-" + f.gcx + "-" + f.gcy;
+    kept.push({ lat: f.lat, lon: f.lon, alert: googleMapAlert(id, cls, f.lat, f.lon, now) });
+  }
+  const trimmed = kept.slice(0, GMAPS_MAX_ALERTS).map((k) => k.alert);
+  const out = {
+    alerts: trimmed,
+    queries: okTiles,
+    total: kept.length,
+    tiles: tiles.length,
+    mode: "traffic-only",
+    center: { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 },
+  };
+  if (trimmed.length < kept.length) out.dropped = kept.length - trimmed.length;
+  if (failures.length) out.warnings = failures.slice(0, 3);
+  return out;
+}
+
 /* --------------------------------------------------------------- routes --- */
 
 async function handleApi(request, env) {
@@ -842,8 +1194,8 @@ async function handleApi(request, env) {
     return json({ ok: false, error: "method_not_allowed" }, 405);
   }
 
-  if (src !== "wzsabre" && src !== "trafficjson") {
-    return json({ ok: false, error: "bad_source", detail: "src must be wzsabre or trafficjson" }, 400);
+  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps") {
+    return json({ ok: false, error: "bad_source", detail: "src must be wzsabre, trafficjson or gmaps" }, 400);
   }
   const hasPos = url.searchParams.get("lat") !== null || request.method === "POST";
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (hasPos && lat === 0 && lon === 0)) {
@@ -852,7 +1204,7 @@ async function handleApi(request, env) {
 
   const started = Date.now();
   try {
-    const data = await fetchWaze(lat, lon, src, env);
+    const data = src === "gmaps" ? await fetchGoogleTraffic(lat, lon) : await fetchWaze(lat, lon, src, env);
     return json({
       ok: true,
       src,
@@ -891,8 +1243,9 @@ export default {
       return json({
         ok: true,
         service: "sentinel-map",
-        what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson'} for live alerts within 5 miles",
+        what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson' | 'gmaps'} for live alerts within 5 miles",
         radiusMi: RADIUS_MI,
+        googleTraffic: "gmaps is an unofficial Google Maps traffic-tile reader (traffic only)",
       });
     }
     return json({ ok: false, error: "method_not_allowed" }, 405);
@@ -908,4 +1261,8 @@ export {
   fVar,
   fBytes,
   protoLine,
+  fetchGoogleTraffic,
+  googleTrafficTiles,
+  decodeTrafficTilePng,
+  trafficColorClass,
 };

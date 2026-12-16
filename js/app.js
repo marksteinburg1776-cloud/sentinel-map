@@ -18,7 +18,7 @@
   const POLICE_ALERT_MI = 3;
   const REFRESH_MS = 30000;
   const STORE = "sentinel.v1.";
-  const SOURCES = ["trafficjson", "wzsabre"];
+  const SOURCES = ["trafficjson", "wzsabre", "gmaps"];
 
   const TYPE_LABEL = {
     POLICE_VISIBLE: "Police visible",
@@ -54,11 +54,15 @@
     BAD_WEATHER_SLIPPERY_ROAD: "Slippery road",
     PERMANENT_HAZARD_SPEED_BUMP: "Speed bump",
     PERMANENT_HAZARD_SCHOOL_ZONE: "School zone",
+    GMAPS_INCIDENT: "Closure / incident",
+    GMAPS_HEAVY: "Heavy traffic",
+    GMAPS_SLOW: "Slow traffic",
   };
 
   const SRC_LABEL = {
-    trafficjson: "Traffic.json",
+    trafficjson: "wzTesla",
     wzsabre: "wzSabre",
+    gmaps: "gMaps",
     excam: "ExCam",
   };
 
@@ -76,6 +80,7 @@
     lastFetchCenter: null,
     cams: null,
     camsAt: 0,
+    camsError: false,
     pos: null,
     follow: true,
     armSetLoc: false,
@@ -481,12 +486,15 @@
       if (!res.ok) throw new Error("HTTP " + res.status);
       S.cams = await res.json();
       S.camsAt = S.cams.generated || Date.now();
+      S.camsError = false;
       refreshCameras();
       updateCounts();
     } catch (e) {
       S.cams = null;
+      S.camsError = true;
       refreshCameras();
     }
+    updateSourceStatus();
   }
 
   function ageShort(ms) {
@@ -507,7 +515,8 @@
       case "bad_position": return "bad location";
       case "upstream": {
         const m = String(message || "").trim();
-        return m && m !== "upstream" ? "Waze upstream error (" + m.slice(0, 90) + ")" : "Waze upstream error";
+        const who = S.source === "gmaps" ? "Google traffic" : "Waze";
+        return m && m !== "upstream" ? who + " upstream error (" + m.slice(0, 90) + ")" : who + " upstream error";
       }
       case "network": return "cannot reach live backend";
       default: {
@@ -517,7 +526,51 @@
     }
   }
 
+  // Corner connection pill: one chip for the active Waze source that supplies
+  // police + traffic, and one for the ExCam camera source when cameras are on.
+  function sourceChip(lvl, name, desc, kind) {
+    return '<span class="src-chip ' + lvl + '" data-source="' + esc(kind) + '" title="' +
+      esc(name + " · " + desc) + '"><i></i><b>' + esc(name) + "</b><span>" + esc(desc) + "</span></span>";
+  }
+
+  function updateSourceStatus() {
+    const box = $("sourceStatus");
+    if (!box) return;
+    const srcName = SRC_LABEL[S.source] || S.source;
+    let lvl = "warn";
+    let desc = "waiting";
+    if (!WORKER_URL) {
+      lvl = "off"; desc = "not configured";
+    } else if (!S.pos) {
+      lvl = "warn"; desc = "waiting for location";
+    } else if (S.fetchError) {
+      lvl = !S.feed || !S.feedAt ? "off" : "warn";
+      desc = S.feed && S.feedAt ? "error · retrying" : "retrying";
+    } else if (S.fetching) {
+      lvl = S.feed ? "ok" : "warn";
+      desc = S.feed ? "refreshing…" : "connecting…";
+    } else if (S.feed && S.feedAt) {
+      const age = Math.max(0, Date.now() - S.feedAt);
+      lvl = age < 90000 ? "ok" : "warn";
+      desc = "live · " + ageShort(age);
+    } else {
+      lvl = "warn"; desc = "waiting";
+    }
+    let html = sourceChip(lvl, srcName, desc + (S.source === "gmaps" ? " · traffic only" : ""), "alerts");
+    if (S.layers.speed || S.layers.red) {
+      if (S.cams && S.cams.cams) {
+        html += sourceChip("ok", "ExCam", S.cams.cams.length.toLocaleString("en-US") + " cams", "cameras");
+      } else if (S.camsError) {
+        html += sourceChip("off", "ExCam", "unavailable", "cameras");
+      } else {
+        html += sourceChip("warn", "ExCam", "loading…", "cameras");
+      }
+    }
+    box.innerHTML = html;
+  }
+
   function updateLive() {
+    updateSourceStatus();
     if (!WORKER_URL) { setLive("off", "On-demand backend not configured"); return; }
     if (!S.pos) { setLive("warn", "Waiting for location"); return; }
     if (S.fetching && !S.feed) { setLive("warn", "Fetching within 5 mi…"); return; }
@@ -581,9 +634,12 @@
   }
 
   function sourceNote() {
+    if (S.source === "gmaps") {
+      return "gMaps: unofficial reader for the Google Maps website's live traffic layer. It fetches the traffic tiles covering your 5 miles, decodes them, and pins the heavy/slow stretches and closure icons it can see. Traffic only: no police, no speed traps, no street names, and no report times or votes. May break or be rate-limited by Google.";
+    }
     return S.source === "trafficjson"
-      ? "Traffic.json recipe: one wide 5-mile MapDisplayed viewport per request. Fewer Waze queries; closer to the original template."
-      : "wzSabre recipe: five shrinking viewports inside the same 5 miles, merged add/remove deltas. Denser detail, more Waze queries.";
+      ? "wzTesla (Traffic.json): one wide 5-mile MapDisplayed viewport per request. Fewer Waze queries; closer to the original template."
+      : "wzSabre: five shrinking viewports inside the same 5 miles, merged add/remove deltas. Denser detail, more Waze queries.";
   }
 
   /* ------------------------------------------------------------- markers */
@@ -840,7 +896,9 @@
       el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
         (a.sub && a.kind === "traffic" && TYPE_LABEL[a.sub] && a.cls !== "JAM" ? "" : "");
       const meta = el.querySelector(".thumbs");
-      meta.textContent = a.thumbs ? "👍 " + a.thumbs : "No votes yet";
+      meta.textContent = a.src === "gmaps"
+        ? "Google traffic layer"
+        : a.thumbs ? "👍 " + a.thumbs : "No votes yet";
       const street = el.querySelector(".street");
       street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
       el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
@@ -858,6 +916,18 @@
     }
     if (announce) announcePolice(shown);
     lastPills = nowIn;
+  }
+
+  // Spoken form, exactly one sentence per new police report:
+  // "Police reported <x> miles ahead on <road or UNKNOWN>, <x> minutes ago,
+  //  <x> thumbs up" or "UNCONFIRMED" when the report has no thumbs-up votes.
+  function policeSpeech(a, distMi) {
+    const road = String(a.street || "").trim() || "UNKNOWN";
+    const mins = Math.max(0, Math.round((Date.now() - (Number(a.t) || Date.now())) / 60000));
+    const n = Math.max(0, Math.round(Number(a.thumbs) || 0));
+    const votes = n > 0 ? n + (n === 1 ? " thumb up" : " thumbs up") : "UNCONFIRMED";
+    return "Police reported " + distMi.toFixed(1) + " miles ahead on " + road + ", " +
+      mins + " minutes ago, " + votes + ".";
   }
 
   // A police report notifies once when it is (or comes) within 3 miles of the
@@ -879,9 +949,7 @@
     if (S.sound) chime();
     if (S.voice && "speechSynthesis" in window) {
       try {
-        const text = fresh.length === 1
-          ? "Police reported, " + fresh[0].dist.toFixed(1) + " miles away."
-          : fresh.length + " police reports within 3 miles. Nearest, " + fresh[0].dist.toFixed(1) + " miles away.";
+        const text = fresh.map((f) => policeSpeech(f.a, f.dist)).join(" ");
         const u = new SpeechSynthesisUtterance(text);
         u.rate = 1.02;
         speechSynthesis.speak(u);
@@ -956,19 +1024,23 @@
   function updateCoverageBanner() {
     const banner = $("coverageBanner");
     if (!banner) return;
+    const setBanner = (on) => {
+      banner.hidden = !on;
+      document.body.classList.toggle("has-banner", on);
+    };
 
     if (!WORKER_URL) {
-      banner.hidden = false;
+      setBanner(true);
       $("coverageText").textContent =
         "On-demand live data needs the bundled Cloudflare Worker (worker/worker.js). " +
         "Deploy it once, then put its https://…workers.dev URL in js/config.js.";
       setBannerLink("Setup guide", repoBase() + "/blob/main/README.md#deploy", null);
       return;
     }
-    if (!S.pos) { banner.hidden = true; return; }
+    if (!S.pos) { setBanner(false); return; }
 
     if (S.fetchError) {
-      banner.hidden = false;
+      setBanner(true);
       const prefix = S.feedAt ? "Showing alerts from " + ageShort(Date.now() - S.feedAt) + ". " : "";
       const detail = shortError(S.errorCode, S.fetchError);
       $("coverageText").textContent =
@@ -979,7 +1051,7 @@
       });
       return;
     }
-    banner.hidden = true;
+    setBanner(false);
   }
 
   /* --------------------------------------------------------------- rebuild */
@@ -992,6 +1064,7 @@
     updateSourceUI();
     refreshCameras();
     updateLive();
+    updateSourceStatus();
   }
 
   /* --------------------------------------------------------------- UI */
@@ -1037,6 +1110,7 @@
     $("tgVoice").checked = S.voice;
     document.querySelectorAll("#radiusSeg button").forEach((b) => {
       b.classList.toggle("on", Number(b.dataset.mi) === S.radiusMi);
+      b.setAttribute("aria-checked", Number(b.dataset.mi) === S.radiusMi ? "true" : "false");
     });
 
     const info = $("coverageInfo");
@@ -1048,7 +1122,7 @@
       info.textContent =
         "Last fetched " + ageShort(Date.now() - S.feedAt) + " for " + S.pos.lat.toFixed(3) + ", " + S.pos.lon.toFixed(3) +
         " (within 5 mi). Next refresh in up to 30 s while this page stays open. Source: " +
-        (SRC_LABEL[S.source] || S.source) + " only.";
+        (SRC_LABEL[S.source] || S.source) + (S.source === "gmaps" ? " only (traffic only)." : " only.");
     } else {
       info.textContent = "Requesting alerts within 5 miles of your position from " + (SRC_LABEL[S.source] || S.source) + "…";
     }
