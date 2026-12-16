@@ -368,7 +368,7 @@
       store("feed", JSON.stringify(data));
       store("feedAt", S.feedAt);
       rebuildAll();
-      setLive("ok", "Live · updated " + ageText(data.generated));
+      updateLive();
     } catch (e) {
       const cached = localStorage.getItem(STORE + "feed");
       if (cached && !S.feed) {
@@ -396,6 +396,15 @@
       S.cams = null;
       refreshCameras();
     }
+  }
+
+  function updateLive() {
+    if (!S.feed) return;
+    const gen = S.feed.generated || S.feedAt;
+    const age = Date.now() - gen;
+    if (age < 75 * 60000) setLive("ok", "Live · updated " + ageText(gen));
+    else if (age < 6 * 3600000) setLive("warn", "Feed is " + ageText(gen));
+    else setLive("off", "Feed is " + ageText(gen));
   }
 
   function setLive(kind, text) {
@@ -1100,12 +1109,7 @@
     }, REFRESH_MS);
 
     setInterval(() => {
-      if (S.feed) {
-        const age = Date.now() - S.feedAt;
-        if (age < 90000) setLive("ok", "Live · updated " + ageText(S.feed.generated));
-        else if (age < 20 * 60000) setLive("warn", "Feed is " + Math.round(age / 60000) + " min old");
-        else setLive("off", "Feed is stale");
-      }
+      updateLive();
       if (S.pos) updatePills(false);
     }, 30000);
   }
