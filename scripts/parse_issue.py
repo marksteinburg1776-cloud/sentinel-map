@@ -18,7 +18,8 @@ def main():
     lat, lon = grab("lat"), grab("lon")
     match = re.search(r"(?im)^\s*label\s*:\s*(.+)$", body)
     label = (match.group(1).strip() if match else "") or "Requested area"
-    label = re.sub(r"[,\n\r]+", " ", label)[:60].strip()
+    label = re.sub(r"[,\n\r]+", " ", label)
+    label = re.sub(r"\s+", " ", label)[:60].strip()
 
     out = os.environ.get("GITHUB_OUTPUT")
     if out:

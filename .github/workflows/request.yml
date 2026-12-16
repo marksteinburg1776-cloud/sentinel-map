@@ -5,6 +5,7 @@ on:
     types: [opened, edited]
 
 permissions:
+  actions: write
   contents: read
   issues: write
   pages: write
