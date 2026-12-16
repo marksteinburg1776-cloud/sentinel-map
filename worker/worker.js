@@ -7,7 +7,8 @@
 
      wzsabre      five shrinking viewports around the spot (denser catch)
      trafficjson  one viewport around the spot (the Traffic.json recipe)
-     gmaps        unofficial Google Maps traffic-tile reader (traffic only)
+     gmaps        built-in unofficial Google Maps traffic-tile reader: returns
+                  colored road segments (traffic only, never pins or pills)
 
    Nothing is scheduled or pre-fetched for cities. No visitor = no requests.
 
@@ -26,7 +27,7 @@ const PROTOCOL_VERSION = 234;
 const HOST = "rt-xlb-am.waze.com";
 const RADIUS_MI = 5;
 const MAX_ALERTS = 150;
-const GMAPS_MAX_ALERTS = 40;
+const GMAPS_MAX_SEGMENTS = 900;
 const GMAPS_ZOOM = 12;
 const UPSTREAM_TIMEOUT_MS = 30000;
 const QUERY_DELAY_MS = 350;
@@ -827,11 +828,9 @@ async function fetchWaze(lat, lon, src, env) {
    map tiles with traffic speed colours baked into the roads and incident
    markers (such as the red no-entry closure icon) drawn inside the tiles.
    Tiles covering the 5-mile circle are fetched on demand, decoded, and turned
-   into traffic alerts:
-
-     - compact round red blobs with a white core  -> GMAPS_INCIDENT (Google icon)
-     - red (slow) / amber (moderate) road pixels  -> GMAPS_HEAVY / GMAPS_SLOW
-       grouped into ~24 px map cells (~0.5 mi)
+   into short road segments the page colors directly on the map (no pins or
+   pills): red = heavy, orange = moderate/slow. Incident icons are masked out so
+   they do not look like red road.
 
    Traffic only: the Google Maps website exposes no police reports, street
    names, report times or vote counts here. This connector is unofficial, can
@@ -1031,37 +1030,70 @@ function analyzeGoogleTile(img, tile, z, out) {
     for (let y = Math.max(0, miny - 1); y <= Math.min(H - 1, maxy + 1); y++) {
       for (let x = Math.max(0, minx - 1); x <= Math.min(W - 1, maxx + 1); x++) iconMask[y * W + x] = 1;
     }
-    const px = sx / n, py = sy / n;
-    const ll = tileFloatToLatLon((tile.x * 256 + px) / 256, (tile.y * 256 + py) / 256, z);
-    out.icons.push({ lat: ll.lat, lon: ll.lon, tileX: tile.x, tileY: tile.y, px, py });
   }
 
-  // Traffic flow: group slow (red) / moderate (amber) road pixels into cells.
-  const CELL = 24;
+  // Colored road pixels: per 10 px cell (~0.21 mi at z12) and per class
+  // (heavy = red, moderate = amber) fit a line through the pixels so each
+  // segment follows the road direction instead of forming a square blob.
+  const CELL = 10;
+  const PAD = 2.8;
   for (let cy = 0; cy < H; cy += CELL) {
     for (let cx = 0; cx < W; cx += CELL) {
-      let red = 0, amber = 0, sx = 0, sy = 0;
       const xEnd = Math.min(W, cx + CELL), yEnd = Math.min(H, cy + CELL);
-      for (let y = cy; y < yEnd; y++) {
-        for (let x = cx; x < xEnd; x++) {
-          const j = y * W + x;
-          if (iconMask[j]) continue;
-          const c = cls[j];
-          if (c >= 3) { red++; sx += x; sy += y; }
-          else if (c === 2) { amber++; sx += x; sy += y; }
+      for (let heavy = 0; heavy < 2; heavy++) {
+        const xs = [], ys = [];
+        for (let y = cy; y < yEnd; y++) {
+          for (let x = cx; x < xEnd; x++) {
+            const j = y * W + x;
+            if (iconMask[j]) continue;
+            const c = cls[j];
+            if (heavy ? c >= 3 : c === 2) { xs.push(x); ys.push(y); }
+          }
         }
+        const n = xs.length;
+        if (n < (heavy ? 5 : 6)) continue;
+        let mx = 0, my = 0;
+        for (let i = 0; i < n; i++) { mx += xs[i]; my += ys[i]; }
+        mx /= n; my /= n;
+        let sxx = 0, syy = 0, sxy = 0;
+        for (let i = 0; i < n; i++) {
+          const dx = xs[i] - mx, dy = ys[i] - my;
+          sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+        }
+        const diff = (sxx - syy) / 2, disc = Math.sqrt(diff * diff + sxy * sxy);
+        const l1 = (sxx + syy) / 2 + disc, l2 = Math.max(0, (sxx + syy) / 2 - disc);
+        // Reject round blobs (not road-like): icons, shields, labels, and cells
+        // where two crossing roads would otherwise average into a diagonal.
+        if (l1 < 2.5 || l2 > l1 * 0.24) continue;
+        const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+        const ux = Math.cos(ang), uy = Math.sin(ang);
+        let tmin = 1e9, tmax = -1e9;
+        for (let i = 0; i < n; i++) {
+          const t = (xs[i] - mx) * ux + (ys[i] - my) * uy;
+          if (t < tmin) tmin = t;
+          if (t > tmax) tmax = t;
+        }
+        if (tmax - tmin < 6) continue;
+        const half = (tmax - tmin) / 2 + PAD;
+        const tc = (tmax + tmin) / 2;
+        const ax = tile.x * 256 + (mx + ux * (tc - half));
+        const ay = tile.y * 256 + (my + uy * (tc - half));
+        const bx = tile.x * 256 + (mx + ux * (tc + half));
+        const by = tile.y * 256 + (my + uy * (tc + half));
+        const A = tileFloatToLatLon(ax / 256, ay / 256, z);
+        const B = tileFloatToLatLon(bx / 256, by / 256, z);
+        const mid = tileFloatToLatLon((ax + bx) / 512, (ay + by) / 512, z);
+        const gcx = tile.x * (256 / CELL) + Math.floor(cx / CELL);
+        const gcy = tile.y * (256 / CELL) + Math.floor(cy / CELL);
+        out.segments.push({
+          id: "g-" + (heavy ? "h" : "m") + "-" + z + "-" + gcx + "-" + gcy,
+          k: heavy ? "h" : "m",
+          a: [Math.round(A.lat * 1e5) / 1e5, Math.round(A.lon * 1e5) / 1e5],
+          b: [Math.round(B.lat * 1e5) / 1e5, Math.round(B.lon * 1e5) / 1e5],
+          lat: mid.lat, lon: mid.lon,
+          n, z,
+        });
       }
-      if (red < 10 && amber < 16) continue;
-      const total = red + amber;
-      const px = sx / total, py = sy / total;
-      const gx = tile.x * 256 + px, gy = tile.y * 256 + py;
-      const ll = tileFloatToLatLon(gx / 256, gy / 256, z);
-      out.flows.push({
-        heavy: red >= 10,
-        lat: ll.lat, lon: ll.lon,
-        score: red * 3 + amber,
-        gcx: Math.floor(gx / CELL), gcy: Math.floor(gy / CELL), z,
-      });
     }
   }
 }
@@ -1093,30 +1125,11 @@ async function fetchGoogleTile(tile) {
   return new Uint8Array(buf);
 }
 
-function googleMapAlert(id, cls, lat, lon, now) {
-  return {
-    id,
-    kind: "traffic",
-    cls,
-    sub: cls,
-    lat: Math.round(lat * 1e6) / 1e6,
-    lon: Math.round(lon * 1e6) / 1e6,
-    bearing: 0,
-    t: now,
-    thumbs: 0,
-    street: "",
-    city: "",
-    reporter: "Google Maps traffic",
-    src: "gmaps",
-  };
-}
-
 async function fetchGoogleTraffic(lat, lon) {
   const z = GMAPS_ZOOM;
   const tiles = googleTrafficTiles(lat, lon, z);
   if (!tiles.length) throw new WazeError("google traffic: no tiles cover this position");
-  const now = Date.now();
-  const raw = { icons: [], flows: [] };
+  const raw = { segments: [] };
   const failures = [];
   const results = await Promise.all(tiles.map(async (tile) => {
     try {
@@ -1136,35 +1149,25 @@ async function fetchGoogleTraffic(lat, lon) {
   }
   if (!okTiles) throw new WazeError("google traffic tiles failed (" + (failures[0] || "no response") + ")");
 
-  // Keep icons first, then the worst slow stretches, one alert per 0.62 mi.
-  const kept = [];
-  raw.icons.sort((a, b) => a.tileY - b.tileY || a.tileX - b.tileX || a.py - b.py);
-  for (const ic of raw.icons) {
-    if (kept.length >= GMAPS_MAX_ALERTS) break;
-    if (haversineMi(lat, lon, ic.lat, ic.lon) > RADIUS_MI + 0.01) continue;
-    if (kept.some((k) => haversineMi(k.lat, k.lon, ic.lat, ic.lon) < 0.12)) continue;
-    const id = "g-inc-" + z + "-" + ic.tileX + "-" + ic.tileY + "-" + Math.round(ic.px / 8) + "-" + Math.round(ic.py / 8);
-    kept.push({ lat: ic.lat, lon: ic.lon, alert: googleMapAlert(id, "GMAPS_INCIDENT", ic.lat, ic.lon, now) });
-  }
-  raw.flows.sort((a, b) => (Number(b.heavy) - Number(a.heavy)) || (b.score - a.score));
-  for (const f of raw.flows) {
-    if (kept.length >= GMAPS_MAX_ALERTS) break;
-    if (haversineMi(lat, lon, f.lat, f.lon) > RADIUS_MI + 0.01) continue;
-    if (kept.some((k) => haversineMi(k.lat, k.lon, f.lat, f.lon) < 0.62)) continue;
-    const cls = f.heavy ? "GMAPS_HEAVY" : "GMAPS_SLOW";
-    const id = "g-" + (f.heavy ? "heavy" : "slow") + "-" + f.z + "-" + f.gcx + "-" + f.gcy;
-    kept.push({ lat: f.lat, lon: f.lon, alert: googleMapAlert(id, cls, f.lat, f.lon, now) });
-  }
-  const trimmed = kept.slice(0, GMAPS_MAX_ALERTS).map((k) => k.alert);
+  // Road segments inside the radius, heavy (red) first. One segment per
+  // class per 16 px cell; the page draws them as colored road highlights.
+  const kept = raw.segments
+    .filter((s) => haversineMi(lat, lon, s.lat, s.lon) <= RADIUS_MI + 0.25)
+    .sort((a, b) => (b.k === "h") - (a.k === "h") || b.n - a.n);
+  const trimmed = kept.slice(0, GMAPS_MAX_SEGMENTS);
+  const traffic = trimmed.map((s) => ({ id: s.id, k: s.k, a: s.a, b: s.b }));
   const out = {
-    alerts: trimmed,
+    alerts: [],
+    traffic,
+    heavy: traffic.filter((s) => s.k === "h").length,
+    slow: traffic.filter((s) => s.k !== "h").length,
     queries: okTiles,
     total: kept.length,
     tiles: tiles.length,
-    mode: "traffic-only",
+    mode: "traffic-roads",
     center: { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 },
   };
-  if (trimmed.length < kept.length) out.dropped = kept.length - trimmed.length;
+  if (traffic.length < kept.length) out.dropped = kept.length - traffic.length;
   if (failures.length) out.warnings = failures.slice(0, 3);
   return out;
 }
@@ -1245,7 +1248,7 @@ export default {
         service: "sentinel-map",
         what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson' | 'gmaps'} for live alerts within 5 miles",
         radiusMi: RADIUS_MI,
-        googleTraffic: "gmaps is an unofficial Google Maps traffic-tile reader (traffic only)",
+        googleTraffic: "gmaps is the built-in unofficial Google Maps traffic-tile reader (traffic-only red/orange road segments)",
       });
     }
     return json({ ok: false, error: "method_not_allowed" }, 405);

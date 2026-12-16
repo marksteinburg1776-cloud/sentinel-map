@@ -18,7 +18,7 @@
   const POLICE_ALERT_MI = 3;
   const REFRESH_MS = 30000;
   const STORE = "sentinel.v1.";
-  const SOURCES = ["trafficjson", "wzsabre", "gmaps"];
+  const SOURCES = ["trafficjson", "wzsabre"];
 
   const TYPE_LABEL = {
     POLICE_VISIBLE: "Police visible",
@@ -54,9 +54,6 @@
     BAD_WEATHER_SLIPPERY_ROAD: "Slippery road",
     PERMANENT_HAZARD_SPEED_BUMP: "Speed bump",
     PERMANENT_HAZARD_SCHOOL_ZONE: "School zone",
-    GMAPS_INCIDENT: "Closure / incident",
-    GMAPS_HEAVY: "Heavy traffic",
-    GMAPS_SLOW: "Slow traffic",
   };
 
   const SRC_LABEL = {
@@ -78,6 +75,8 @@
     fetching: false,
     lastFetchStart: 0,
     lastFetchCenter: null,
+    // Built-in gMaps traffic layer (always on, never a selectable source).
+    gmaps: { data: null, at: 0, error: null, fetching: false, center: null },
     cams: null,
     camsAt: 0,
     camsError: false,
@@ -99,8 +98,10 @@
     demoAngle: 0,
   };
 
-  let map, youMarker, radiusCircle, alertLayer, cameraLayer;
+  let map, youMarker, radiusCircle, alertLayer, cameraLayer, trafficLayer;
   let alertMarkers = [];
+  let gmapsController = null;
+  let gmapsRequest = 0;
   let pillEls = new Map();
   let lastPills = new Set();
   let alertedPolice = new Set();
@@ -175,8 +176,6 @@
       ref: ESRI + "/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
     },
   };
-  const ATTRIB = 'Tiles &copy; <a href="https://www.esri.com/">Esri</a> &middot; HERE, Garmin, OpenStreetMap contributors';
-
   let baseLayer, labelLayer;
 
   function setBaseLayer() {
@@ -186,7 +185,7 @@
     baseLayer = L.tileLayer(set.base, {
       maxZoom: 19,
       maxNativeZoom: 16,
-      attribution: ATTRIB,
+      attribution: "",
     }).addTo(map);
     labelLayer = L.tileLayer(set.ref, {
       maxZoom: 19,
@@ -201,7 +200,7 @@
   function initMap() {
     map = L.map("map", {
       zoomControl: false,
-      attributionControl: true,
+      attributionControl: false,
       preferCanvas: true,
       worldCopyJump: true,
       minZoom: 4,
@@ -210,6 +209,8 @@
 
     map.createPane("labels");
     map.getPane("labels").style.zIndex = 250;
+    map.createPane("traffic");
+    map.getPane("traffic").style.zIndex = 400;
     map.createPane("cams");
     map.getPane("cams").style.zIndex = 410;
     map.createPane("alerts");
@@ -219,6 +220,7 @@
 
     setBaseLayer();
 
+    trafficLayer = L.layerGroup().addTo(map);
     alertLayer = L.layerGroup().addTo(map);
     cameraLayer = L.layerGroup().addTo(map);
 
@@ -417,11 +419,14 @@
 
   async function loadFeed() {
     if (!WORKER_URL || !S.pos) { updateLive(); return; }
+    const center = { lat: S.pos.lat, lon: S.pos.lon };
+    // The built-in gMaps traffic layer refreshes on the same on-demand cycle,
+    // independent of which Waze source is selected (and even if that fails).
+    loadGmaps(center);
     if (S.fetching) return;
 
     const reqId = ++activeRequest;
     const src = S.source;
-    const center = { lat: S.pos.lat, lon: S.pos.lon };
     S.fetching = true;
     S.lastFetchStart = Date.now();
     S.lastFetchCenter = center;
@@ -480,6 +485,85 @@
     }
   }
 
+  async function loadGmaps(center) {
+    if (!WORKER_URL || !center) { updateSourceStatus(); return; }
+    if (S.gmaps.fetching) {
+      const cur = S.gmaps.center;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      if (moved > 0.75) {
+        gmapsRequest++;
+        if (gmapsController) gmapsController.abort();
+        gmapsController = null;
+        S.gmaps.fetching = false;
+      } else {
+        return;
+      }
+    }
+    const reqId = ++gmapsRequest;
+    S.gmaps.center = center;
+    S.gmaps.fetching = true;
+    S.gmaps.error = null;
+    updateSourceStatus();
+    const ctrl = new AbortController();
+    gmapsController = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const res = await fetch(WORKER_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src: "gmaps" }),
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* not JSON */ }
+      if (reqId !== gmapsRequest) return;
+      if (!res.ok || !data || !data.ok || !Array.isArray(data.traffic)) {
+        throw new Error((data && (data.message || data.error)) || ("gMaps backend returned HTTP " + res.status));
+      }
+      S.gmaps.data = {
+        traffic: data.traffic,
+        heavy: Number(data.heavy) || 0,
+        slow: Number(data.slow) || 0,
+      };
+      S.gmaps.at = Date.now();
+      S.gmaps.error = null;
+      refreshGmaps();
+    } catch (e) {
+      if (reqId !== gmapsRequest) return;
+      S.gmaps.error = (e && e.message) || "network";
+    } finally {
+      clearTimeout(timeout);
+      if (reqId === gmapsRequest) {
+        S.gmaps.fetching = false;
+        gmapsController = null;
+        updateSourceStatus();
+      }
+    }
+  }
+
+  // Paint the gMaps road segments: heavy = red, moderate/slow = orange. These
+  // are road highlights on the map, never pins or pills.
+  function refreshGmaps() {
+    if (!trafficLayer) return;
+    trafficLayer.clearLayers();
+    const data = S.gmaps.data;
+    if (!data || !Array.isArray(data.traffic)) return;
+    for (const seg of data.traffic) {
+      if (!seg || !Array.isArray(seg.a) || !Array.isArray(seg.b)) continue;
+      const heavy = seg.k === "h";
+      L.polyline([seg.a, seg.b], {
+        pane: "traffic",
+        color: heavy ? "#f05252" : "#fb923c",
+        weight: heavy ? 8 : 7,
+        opacity: 0.82,
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: false,
+      }).addTo(trafficLayer);
+    }
+  }
+
   async function loadCams() {
     try {
       const res = await fetch(CAMS_URL, { cache: "force-cache" });
@@ -515,8 +599,7 @@
       case "bad_position": return "bad location";
       case "upstream": {
         const m = String(message || "").trim();
-        const who = S.source === "gmaps" ? "Google traffic" : "Waze";
-        return m && m !== "upstream" ? who + " upstream error (" + m.slice(0, 90) + ")" : who + " upstream error";
+        return m && m !== "upstream" ? "Waze upstream error (" + m.slice(0, 90) + ")" : "Waze upstream error";
       }
       case "network": return "cannot reach live backend";
       default: {
@@ -526,11 +609,33 @@
     }
   }
 
-  // Corner connection pill: one chip for the active Waze source that supplies
-  // police + traffic, and one for the ExCam camera source when cameras are on.
+  // Corner connection pills: the selected Waze source (police + traffic), the
+  // built-in gMaps traffic layer (always on), and ExCam when cameras are shown.
   function sourceChip(lvl, name, desc, kind) {
     return '<span class="src-chip ' + lvl + '" data-source="' + esc(kind) + '" title="' +
       esc(name + " · " + desc) + '"><i></i><b>' + esc(name) + "</b><span>" + esc(desc) + "</span></span>";
+  }
+
+  function gmapsChip() {
+    const g = S.gmaps;
+    let lvl = "warn";
+    let desc = "waiting";
+    if (!WORKER_URL) {
+      lvl = "off"; desc = "not configured";
+    } else if (!S.pos) {
+      lvl = "warn"; desc = "waiting for location";
+    } else if (g.fetching) {
+      lvl = g.data ? "ok" : "warn";
+      desc = g.data ? "refreshing…" : "connecting…";
+    } else if (g.error) {
+      lvl = g.data && g.at ? "warn" : "off";
+      desc = g.data && g.at ? "error · retrying" : "unavailable";
+    } else if (g.data && g.at) {
+      const age = Math.max(0, Date.now() - g.at);
+      lvl = age < 90000 ? "ok" : "warn";
+      desc = "live · " + ageShort(age);
+    }
+    return sourceChip(lvl, "gMaps", desc, "gmaps");
   }
 
   function updateSourceStatus() {
@@ -556,7 +661,8 @@
     } else {
       lvl = "warn"; desc = "waiting";
     }
-    let html = sourceChip(lvl, srcName, desc + (S.source === "gmaps" ? " · traffic only" : ""), "alerts");
+    let html = sourceChip(lvl, srcName, desc, "alerts");
+    html += gmapsChip();
     if (S.layers.speed || S.layers.red) {
       if (S.cams && S.cams.cams) {
         html += sourceChip("ok", "ExCam", S.cams.cams.length.toLocaleString("en-US") + " cams", "cameras");
@@ -634,9 +740,6 @@
   }
 
   function sourceNote() {
-    if (S.source === "gmaps") {
-      return "gMaps: unofficial reader for the Google Maps website's live traffic layer. It fetches the traffic tiles covering your 5 miles, decodes them, and pins the heavy/slow stretches and closure icons it can see. Traffic only: no police, no speed traps, no street names, and no report times or votes. May break or be rate-limited by Google.";
-    }
     return S.source === "trafficjson"
       ? "wzTesla (Traffic.json): one wide 5-mile MapDisplayed viewport per request. Fewer Waze queries; closer to the original template."
       : "wzSabre: five shrinking viewports inside the same 5 miles, merged add/remove deltas. Denser detail, more Waze queries.";
@@ -886,8 +989,10 @@
       if (!el) {
         el = makePill(a);
         pillEls.set(key, el);
-        tray.appendChild(el);
       }
+      // Keep DOM order = priority order, so police pills always sit above
+      // traffic / construction pills even when new ones arrive later.
+      tray.appendChild(el);
       const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
       const bearing = bearingTo(S.pos.lat, S.pos.lon, a.lat, a.lon);
       el.querySelector(".pill-arrow svg").style.transform = "rotate(" + Math.round(bearing) + "deg)";
@@ -896,9 +1001,7 @@
       el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
         (a.sub && a.kind === "traffic" && TYPE_LABEL[a.sub] && a.cls !== "JAM" ? "" : "");
       const meta = el.querySelector(".thumbs");
-      meta.textContent = a.src === "gmaps"
-        ? "Google traffic layer"
-        : a.thumbs ? "👍 " + a.thumbs : "No votes yet";
+      meta.textContent = a.thumbs ? "👍 " + a.thumbs : "No votes yet";
       const street = el.querySelector(".street");
       street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
       el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
@@ -1058,6 +1161,7 @@
 
   function rebuildAll() {
     rebuildAlerts();
+    refreshGmaps();
     updateCounts();
     updatePills(true);
     updateCoverageBanner();
@@ -1122,7 +1226,7 @@
       info.textContent =
         "Last fetched " + ageShort(Date.now() - S.feedAt) + " for " + S.pos.lat.toFixed(3) + ", " + S.pos.lon.toFixed(3) +
         " (within 5 mi). Next refresh in up to 30 s while this page stays open. Source: " +
-        (SRC_LABEL[S.source] || S.source) + (S.source === "gmaps" ? " only (traffic only)." : " only.");
+        (SRC_LABEL[S.source] || S.source) + " only, plus the built-in gMaps traffic layer.";
     } else {
       info.textContent = "Requesting alerts within 5 miles of your position from " + (SRC_LABEL[S.source] || S.source) + "…";
     }

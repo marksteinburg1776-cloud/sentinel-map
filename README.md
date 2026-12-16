@@ -8,20 +8,25 @@ reports, traffic incidents, and speed / red-light cameras. Alerts are fetched
 position, and refreshed **every 30 seconds**. Nothing is scheduled or
 prefetched for cities.
 
-Sources: Waze RT (`wzTesla` / `wzSabre` — police + traffic), the unofficial
-`gMaps` Google Maps traffic-tile reader (traffic only), and the ExCam camera
-database.
+Sources: Waze RT (`wzTesla` / `wzSabre` — police + traffic), the built-in
+`gMaps` Google Maps traffic layer (always on; paints slow/heavy roads red/orange,
+traffic only), and the ExCam camera database.
 
 ![dark map with police and traffic pills](assets/preview.png)
 
 ## Screenshots (local test build, Miami)
 
-| Main map — wzTesla | Main map — gMaps | Settings — sources |
+| Main map — wzTesla | Main map — wzSabre | Settings — police sources |
 | --- | --- | --- |
-| ![main map with wzTesla source](docs/screenshots/main-map-wztesla.png) | ![main map with gMaps traffic only](docs/screenshots/main-map-gmaps.png) | ![settings sheet showing the three sources](docs/screenshots/settings-sources.png) |
+| ![main map with wzTesla source and colored gMaps traffic roads](docs/screenshots/main-map-wztesla.png) | ![main map with wzSabre source and colored gMaps traffic roads](docs/screenshots/main-map-wzsabre.png) | ![settings sheet showing the two police sources](docs/screenshots/settings-sources.png) |
 
-More: [wzSabre main map](docs/screenshots/main-map-wzsabre.png) ·
-[settings sources list](docs/screenshots/settings-sources-list.png).
+More: [settings sources list](docs/screenshots/settings-sources-list.png).
+
+The gMaps traffic layer is built in on both maps: red = heavy traffic, orange =
+slow/moderate. It has no pins or pills and is not a selectable source or a
+toggle. Road-source attribution in the map corner has been removed; the
+bottom-right corner shows connection chips for the active police source, gMaps
+and ExCam.
 
 These captures are from the local test build (page on a local server, bundled
 Worker running under Node, Miami coordinates `25.7617, -80.1918`). The live
@@ -30,21 +35,24 @@ a deployed Worker.
 
 ## What it does
 
-- **One source at a time** — pick `wzTesla` (Waze, Traffic.json recipe),
-  `wzSabre` (Waze, five viewports) or `gMaps` (Google Maps traffic tiles,
-  traffic only) in Layers; never more than one. For the two Waze sources, that
-  single choice supplies both police and traffic. Switching sources drops the
-  old alerts and immediately fetches the new source.
+- **Police source — one at a time** — pick `wzTesla` (Waze, Traffic.json recipe)
+  or `wzSabre` (Waze, five viewports) under **Police sources** in Layers; never
+  more than one. That single choice supplies both police and traffic pins.
+  Switching sources drops the old alerts and immediately fetches the new one.
   - `wzTesla`: one wide `MapDisplayed` viewport around the position.
   - `wzSabre`: five shrinking viewports inside the same 5 miles, merged deltas.
-  - `gMaps`: the Google Maps website's live traffic tiles around the position,
-    decoded to slow/heavy traffic clusters and closure/incident icons. No
-    police, no speed traps, no street names, no report times or votes.
-- **Connection-status pill** — a small corner pill shows each active source
-  (`wzTesla` / `wzSabre` / `gMaps` / `ExCam`) with a coloured dot: green = live,
-  amber = waiting/refreshing, red = failed or not configured. It sits
-  bottom-right on desktop and top-left on narrow screens, and moves above the
-  error banner when one is shown.
+- **Built-in gMaps traffic colors (always on)** — every refresh also fetches the
+  Google Maps website's live traffic tiles for your 5 miles, decodes the PNGs in
+  the Worker and paints the slow/heavy roads straight onto the map: **red =
+  heavy traffic, orange = slow/moderate**. It is not under Police sources, not a
+  button and not a toggle, and adds no pins or pills. Traffic only: no police,
+  no speed traps, no street names, no report times or votes.
+- **Connection-status pills** — bottom-right chips show each active source
+  (`wzTesla` or `wzSabre`, built-in `gMaps`, and `ExCam` when cameras are on)
+  with a coloured dot: green = live, amber = waiting/refreshing or retrying after
+  an error, red = failed with no data yet or not configured. They sit above the
+  error banner when one is shown, and on narrow screens stack top-left. The
+  Leaflet map-data attribution control was removed.
 - **On-demand 5-mile fetching** — when the page knows a position (GPS, saved
   position, `?lat=&lon=`, or Set location), it asks the bundled Worker for alerts
   within 5 straight-line miles and repeats every 30 seconds while open. No
@@ -58,14 +66,16 @@ a deployed Worker.
   > Police reported &lt;x&gt; miles ahead on &lt;road or UNKNOWN&gt;, &lt;x&gt;
   > minutes ago, &lt;x&gt; thumbs up (or UNCONFIRMED if 0 thumbs up).
 - **Traffic incidents** — accidents, jams, hazards, closures, construction,
-  de-duplicated and never stacked on top of each other; gMaps contributes slow /
-  heavy traffic clusters and closure/incident icons read from Google's traffic
-  tiles.
+  de-duplicated and never stacked on top of each other. Police pills always
+  sort above traffic/construction pills for both `wzTesla` and `wzSabre`, even
+  when new ones arrive later. The built-in gMaps layer adds colored road
+  highlights (no pins/pills) for heavy and slow stretches.
 - **Cameras** — speed and red-light cameras from the free wzSabre ExCam database
   (about 12k US cameras), plus mobile-camera reports from Waze. Cameras are a
   static layer refreshed weekly; they are not part of the 30-second alert fetch.
-- **Every item shows its source** — each pill and popup carries the source it
-  came from (`wzTesla`, `wzSabre`, `gMaps`). Speed traps are **not** taken from
+- **Every item shows its source** — each Waze pill and popup carries the source
+  it came from (`wzTesla` or `wzSabre`), and gMaps traffic is shown as colored
+  roads plus its own `gMaps` status chip. Speed traps are **not** taken from
   Google Maps.
 - **Tesla-friendly:** large touch targets, dark map by default, no hover-only
   controls, no scrolling page, geolocation with manual fallback, day/night,
@@ -75,8 +85,9 @@ a deployed Worker.
 
 ```
 GitHub Pages (static)          js/app.js + js/config.js
-  index.html, css, assets      every 30 s POSTs {lat, lon, src} to the Worker
-  data/cameras-us.json         (only while open and only within 5 miles)
+  index.html, css, assets      every 30 s POSTs {lat, lon, src} for the selected
+  data/cameras-us.json         Waze source and POSTs src=gmaps for the built-in
+                               traffic layer (only while open, 5-mile circle)
 
 Cloudflare Worker (free)       worker/worker.js
   receives lat/lon/src         for wzTesla/wzSabre: queries Waze RT for that
@@ -84,10 +95,10 @@ Cloudflare Worker (free)       worker/worker.js
                                caches one anonymous Waze session for ~90 s,
                                filters to a true 5-mile radius and drops
                                stale/duplicate reports
-                               for gMaps: fetches the Google traffic-layer PNG
+                               for gmaps: fetches the Google traffic-layer PNG
                                tiles covering that 5-mile circle, decodes them
-                               in the Worker and returns slow/heavy clusters
-                               plus closure/incident icons (traffic only)
+                               in the Worker and returns heavy (red) / slow
+                               (orange) road segments (traffic only, no pins)
 
 GitHub Action (.github/workflows/deploy.yml)
   refreshes only the weekly ExCam camera database (or uses cache), stages the
@@ -165,9 +176,10 @@ order:
 The map can be used anywhere in the US: the Worker queries around whatever
 position the page reports, not a fixed list of cities.
 
-Debug helpers: `?src=wzsabre` (or `trafficjson`, `gmaps`) selects the source;
-`?demo=1` starts a slow 2-mile demo loop; `?worker=http://127.0.0.1:8787`
-overrides the Worker URL for local testing without editing `js/config.js`.
+Debug helpers: `?src=wzsabre` (or `trafficjson`) selects the Waze source; the
+built-in gMaps layer always loads alongside it. `?demo=1` starts a slow 2-mile
+demo loop; `?worker=http://127.0.0.1:8787` overrides the Worker URL for local
+testing without editing `js/config.js`.
 
 ## Local development
 
@@ -188,16 +200,17 @@ the standard library is enough for the camera script.
   API. The Google Maps website, however, draws its "Live traffic" layer as
   ordinary 256×256 raster PNG tiles with road speed colours baked into the
   roads and incident icons (for example the red closure symbol) baked into the
-  tile. `gmaps` is an **unofficial connector** that does what the browser tab
-  would do for the roads on screen: it asks google.com for those traffic tiles
-  for the 5-mile circle, decodes the PNGs in the Worker (pure JS +
-  `DecompressionStream`) and turns what is drawn into traffic-only alerts:
-  compact round red blobs with a white core become `GMAPS_INCIDENT` pins, red
-  road pixels `GMAPS_HEAVY`, amber road pixels `GMAPS_SLOW`, grouped into
-  roughly 0.3–0.5 mile cells and de-duplicated. Limits: only the slow/heavy
-  roads and icons actually drawn at zoom 12 are visible; there are **no police
-  reports, no speed traps, no street names, no ages and no votes**. It is not an
-  official API, can break the day Google changes its tile URLs, and Google may
+  tile. `gmaps` is an **unofficial built-in reader** that does what the browser
+  tab would do for the roads on screen: the Worker asks google.com for those
+  traffic tiles for the 5-mile circle, decodes the PNGs (pure JS +
+  `DecompressionStream`) and fits short road segments through red and amber
+  road pixels, masking out incident icons so they do not read as traffic. The
+  page draws those segments straight onto the map: **red = heavy, orange =
+  slow/moderate**. It is always on, not a selectable source and not a toggle,
+  and produces no pins or pills. Limits: only the slow/heavy roads drawn at zoom
+  12 are visible, segments are approximate, and there are **no police reports,
+  no speed traps, no street names, no ages and no votes**. It is not an official
+  API, can break the day Google changes its tile URLs, and Google may
   rate-limit or block datacenter IPs (Cloudflare Workers included). No HTML/JS
   scraping and no key are involved. **Speed traps are not taken from Google
   Maps.**
@@ -210,8 +223,8 @@ the standard library is enough for the camera script.
   police reports, speed traps, hazard/incident types, thumbs-up votes and street
   names. It is an internal app protocol, not a public API.
 - If you later have a paid key for a provider that exposes structured incident
-  JSON, the Worker can grow another connector beside `gmaps`; the free build
-  ships the ones above.
+  JSON, the Worker can grow another connector beside `gmaps`; the two Waze
+  police sources and the built-in Google traffic layer are the live ones here.
 
 ## Data limits
 
@@ -226,9 +239,9 @@ the standard library is enough for the camera script.
 - `wzTesla` and `wzSabre` see the same Waze reports but use different
   viewport strategies. Only one is active at a time; neither is "more correct".
 - `gMaps` reads what Google draws on its traffic tiles at zoom 12 (nine tiles
-  around the visitor). It is traffic-only, has no ages or street names, and its
-  cells are approximate. Check the tile count and warnings in the Worker JSON
-  (`tiles`, `warnings`) if Google throttles requests.
+  around the visitor). It is built in and traffic-only, has no ages or street
+  names, and its road segments are approximate. Check the tile count and warnings
+  in the Worker JSON (`tiles`, `warnings`) if Google throttles requests.
 - On-demand requests are only made while the page is open. Closing the page or
   losing location stops fetching.
 

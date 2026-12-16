@@ -402,7 +402,6 @@ body.has-banner .source-status { bottom: 84px; }
 .note code { color: #b8d4ef; background: rgba(148, 180, 214, 0.1); padding: 1px 4px; border-radius: 4px; }
 
 .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-#sourceSeg { grid-template-columns: 1fr; gap: 6px; }
 .seg.small { grid-template-columns: repeat(2, 1fr); }
 .seg button {
   padding: 12px 12px;

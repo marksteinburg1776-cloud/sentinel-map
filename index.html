@@ -94,16 +94,13 @@
 
   <div class="sheet-body">
     <div class="group">
-      <div class="group-title">Police sources <span class="hint">one at a time · Waze = police + traffic · gMaps = traffic only</span></div>
+      <div class="group-title">Police sources <span class="hint">one at a time · police + traffic</span></div>
       <div class="seg" id="sourceSeg" role="radiogroup" aria-label="Police sources">
         <button type="button" data-src="trafficjson" role="radio">
-          <b>wzTesla</b><small>Waze · Traffic.json recipe · 1 viewport within 5 mi · police + traffic</small>
+          <b>wzTesla</b><small>Waze · Traffic.json recipe · 1 viewport · police + traffic</small>
         </button>
         <button type="button" data-src="wzsabre" role="radio">
           <b>wzSabre</b><small>Waze · 5 viewports within 5 mi · police + traffic</small>
-        </button>
-        <button type="button" data-src="gmaps" role="radio">
-          <b>gMaps</b><small>Google Maps website traffic tiles · unofficial · traffic only</small>
         </button>
       </div>
       <p class="note" id="sourceNote"></p>
@@ -136,7 +133,7 @@
         <li><b>wzSabre</b><span>Waze RT via the wzSabre / highway-radar-sabre-plus recipe: five shrinking viewports inside the same 5 miles, merged deltas.</span><em class="ok">live</em></li>
         <li><b>Waze traffic</b><span>Accidents, hazards, jams and closures from the same selected source; each pin keeps its reporting source.</span><em class="ok">live</em></li>
         <li><b>ExCam cameras</b><span>wzSabre's free world camera database, US subset (~12k speed and red-light cameras).</span><em class="ok">live</em></li>
-        <li><b>gMaps</b><span>Unofficial connector for the Google Maps website: on demand the worker downloads the Google traffic-layer tiles covering your 5 miles, decodes the PNGs and pins the slow/heavy stretches and closure/incident icons it can see. Traffic only: no police, speed traps, street names, report times or votes. Not an official API, may break or be rate-limited.</span><em class="ok">live</em></li>
+        <li><b>gMaps traffic colors</b><span>Built-in and always on — not a source button and not a toggle. On every refresh the worker downloads the Google Maps website's live traffic tiles for your 5 miles, decodes the PNGs and colors the roads straight on the map: red for heavy traffic, orange for slow/moderate stretches. No pins or pills. Traffic only (no police, speed traps, street names, times or votes); unofficial, may break or be rate-limited.</span><em class="ok">built-in</em></li>
         <li><b>Apple Maps</b><span>Checked the Apple Maps web app: it ships proprietary binary vector map tiles (MapKit) with no traffic-camera or incident layer request we can read, and no free public incident or community police feed exists. Still not included; nothing is scraped from Apple Maps.</span><em class="no">unavailable</em></li>
       </ul>
     </div>
@@ -144,7 +141,7 @@
     <div class="group">
       <div class="group-title">On-demand fetching</div>
       <p class="note" id="coverageInfo"></p>
-      <p class="note">Only fetched while a map page is open, within 5 miles of the shown position, and refreshed every 30 seconds. One source is active at a time: wzTesla and wzSabre supply both police and traffic; gMaps supplies traffic only. Nothing is scheduled or prefetched for cities; no visitor, no requests.</p>
+      <p class="note">Only fetched while a map page is open, within 5 miles of the shown position, and refreshed every 30 seconds. One Waze source is active at a time (wzTesla or wzSabre — police + traffic pins), and the built-in gMaps traffic layer (red/orange roads) is always fetched alongside it. Nothing is scheduled or prefetched for cities; no visitor, no requests.</p>
     </div>
 
     <div class="group">
@@ -152,9 +149,10 @@
       <p class="note">
         Waze's RT hosts send no CORS headers and its public live-map endpoint returns 403 at Google's edge,
         so the browser cannot call Waze directly. The page sends only its coordinates and chosen source to the
-        bundled Cloudflare Worker (<code>worker/worker.js</code>), which queries Waze (or Google's traffic tiles
-        for gMaps) on demand for that 5-mile circle and keeps one anonymous Waze session. Police and traffic pins
-        are crowd reports (or Google's rendered traffic colours for gMaps) — treat them as hints, not guarantees.
+        bundled Cloudflare Worker (<code>worker/worker.js</code>), which queries Waze plus the built-in
+        Google traffic tiles on demand for that 5-mile circle and keeps one anonymous Waze session.
+        Police and traffic pins are crowd reports; gMaps colors are Google's rendered traffic speeds
+        drawn as road highlights — treat them as hints, not guarantees.
         Cameras come from ExCam and are only as accurate as that community database.
       </p>
       <p class="note privacy">Privacy: the worker stores no visitor positions. Your position stays in this browser
