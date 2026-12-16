@@ -361,7 +361,7 @@ button { font-family: inherit; }
 .note code { color: #b8d4ef; background: rgba(148, 180, 214, 0.1); padding: 1px 4px; border-radius: 4px; }
 
 .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.seg.small { grid-template-columns: repeat(3, 1fr); }
+.seg.small { grid-template-columns: repeat(2, 1fr); }
 .seg button {
   padding: 12px 12px;
   text-align: left;

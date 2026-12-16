@@ -3,39 +3,119 @@
 **Live map: <https://marksteinburg1776-cloud.github.io/sentinel-map/>**
 
 A full-screen live map for a car browser (built for a 2020 Tesla Model 3): police
-reports, speed and red-light cameras, and traffic incidents, with a pill for every
-alert inside a three-mile radius and an arrow pointing at each pin.
-
-Static site on GitHub Pages. A GitHub Action aims to refresh the data every ten
-minutes (GitHub's free scheduler often runs it less often — the header always shows
-how old the data is).
+reports, traffic incidents, and speed / red-light cameras. Alerts are fetched
+**only on demand while the page is open**, within **5 miles** of the visitor's
+position, and refreshed **every 30 seconds**. Nothing is scheduled or
+prefetched for cities.
 
 ![dark map with police and traffic pills](assets/preview.png)
 
-## What you get
+## What it does
 
-- **Police alerts** from two independent Waze pipelines, picked one at a time:
-  `Traffic.json` (single wide viewport) or `wzSabre` (five shrinking viewports).
-  Each pill and popup names the source it came from.
-- **Pills inside 3 miles** (configurable 3/5/8) with how long ago the report was
-  made, thumbs-up count, street, distance and a compass arrow rotated toward the
-  pin. A pill leaves only when you leave its radius. Police reports chime and speak
-  once you are within three miles of the pin, whatever radius is selected.
-- **Traffic incidents** — accidents, jams, hazards, closures, construction —
-  merged across both pipelines, de-duplicated, never stacked on top of each other.
-- **Speed and red-light cameras** from the free wzSabre ExCam database (about
-  12,000 US cameras), plus mobile-camera police reports from Waze.
-- **Every item shows its source.** Google Maps and Apple Maps are listed as
-  unavailable in the Layers sheet, with the reason: neither offers a free public
-  incidents or speed-trap feed.
-- **Tesla-friendly:** huge touch targets, dark map by default, no hover-only
-  controls, no scrolling page, geolocation with manual fallback, day/night toggle,
+- **One source at a time** — pick `Traffic.json` **or** `wzSabre` in Layers;
+  never both. That single choice supplies both police and traffic. Switching
+  sources drops the old alerts and immediately fetches the new source.
+  - `Traffic.json`: one wide `MapDisplayed` viewport around the position.
+  - `wzSabre`: five shrinking viewports inside the same 5 miles, merged deltas.
+- **On-demand 5-mile fetching** — when the page knows a position (GPS, saved
+  position, `?lat=&lon=`, or Set location), it asks the bundled Worker for alerts
+  within 5 straight-line miles and repeats every 30 seconds while open. No
+  visitor, no request.
+- **Police alerts** — pills inside a 3 or 5 mile radius show age, thumbs-up
+  count, street, distance and an arrow pointing at the pin. A pill stays until
+  you leave its radius. A police report chimes (and optionally speaks) once when
+  it is or comes within **3 miles** of you, regardless of whether the selected
+  pill radius is 3 or 5 miles.
+- **Traffic incidents** — accidents, jams, hazards, closures, construction,
+  de-duplicated and never stacked on top of each other.
+- **Cameras** — speed and red-light cameras from the free wzSabre ExCam database
+  (about 12k US cameras), plus mobile-camera reports from Waze. Cameras are a
+  static layer refreshed weekly; they are not part of the 30-second alert fetch.
+- **Every item shows its source.** Google Maps has no free public incidents API,
+  and Apple Maps has no free public incident or community speed-trap API, so
+  neither is scraped or included. Speed traps are **not** taken from Google Maps.
+- **Tesla-friendly:** large touch targets, dark map by default, no hover-only
+  controls, no scrolling page, geolocation with manual fallback, day/night,
   fullscreen, chime and optional spoken police alerts.
+
+## Architecture
+
+```
+GitHub Pages (static)          js/app.js + js/config.js
+  index.html, css, assets      every 30 s POSTs {lat, lon, src} to the Worker
+  data/cameras-us.json         (only while open and only within 5 miles)
+
+Cloudflare Worker (free)       worker/worker.js
+  receives lat/lon/src         queries Waze RT for that 5-mile circle using
+  returns JSON alerts          only the selected source, caches one anonymous
+                               Waze session for ~90 s, filters to a true 5-mile
+                               radius and drops stale/duplicate reports
+
+GitHub Action (.github/workflows/deploy.yml)
+  refreshes only the weekly ExCam camera database (or uses cache), stages the
+  static site and deploys to GitHub Pages. It never fetches alerts.
+```
+
+Waze's RT hosts send no CORS headers and its public live-map endpoint returns
+403 at Google's edge, so the static page cannot call Waze directly. The Worker
+is the small server-side piece that makes on-demand fetching possible.
+
+The Worker keeps one warm Waze session per isolate for about 90 seconds. A
+request on a cold session takes roughly 12–15 seconds because Waze's first
+handshake long-polls; warm requests usually answer in about 2 seconds. The page
+still schedules the next refresh 30 seconds after the previous one starts.
+
+## Deploy
+
+### 1. GitHub Pages
+
+1. Push this repo to GitHub (public — free Pages).
+2. Settings → Pages → Source: **GitHub Actions**.
+3. The `deploy site` workflow runs on every push, so a first push deploys the
+   static site and builds/caches `data/cameras-us.json`.
+
+### 2. Cloudflare Worker (one time, free plan)
+
+1. Create a free account at <https://dash.cloudflare.com/> and open
+   **Workers & Pages → Create → Worker**.
+2. Give it a name (e.g. `sentinel-map`), then **Edit code**, delete the starter,
+   and paste the whole contents of [`worker/worker.js`](worker/worker.js).
+3. **Deploy**. Copy the URL Cloudflare shows, like
+   `https://sentinel-map.your-name.workers.dev`.
+4. Put that URL (no trailing slash) into [`js/config.js`](js/config.js):
+
+   ```js
+   window.SENTINEL_CONFIG = {
+     workerUrl: "https://sentinel-map.your-name.workers.dev",
+   };
+   ```
+
+5. Commit and push. Pages deploys automatically.
+
+No Worker Variables are required: it registers an anonymous Waze account on
+first use and keeps it in Cloudflare's Cache API. If you prefer to supply your
+own Waze account, add Worker Variables `WAZE_USER` and `WAZE_PASS`.
+
+The same Worker can also be deployed from a shell with Wrangler:
+
+```sh
+cd worker
+npx wrangler deploy
+```
+
+Test it directly:
+
+```sh
+curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=wzsabre"
+curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=trafficjson"
+```
+
+Until `workerUrl` is set, the map shows a setup banner and fetches nothing.
 
 ## Location
 
-Tesla's browser often refuses `navigator.geolocation` without a secure context or a
-permission prompt you cannot answer while driving. The app therefore supports, in
+Tesla's browser often refuses `navigator.geolocation` without a secure context
+or a permission prompt you cannot answer while driving. The app supports, in
 order:
 
 1. `?lat=32.5093&lon=-92.1193` in the URL (best for a saved Tesla bookmark),
@@ -43,90 +123,62 @@ order:
 3. GPS, if the browser allows it,
 4. **Set location** → tap the map, or drag the blue dot.
 
-## Coverage: anywhere in the US
+The map can be used anywhere in the US: the Worker queries around whatever
+position the page reports, not a fixed list of cities.
 
-Waze's realtime hosts send no CORS headers and the public live-map endpoint returns
-403 at Google's edge, so a browser cannot ask Waze for its own neighbourhood. The
-data has to be produced server-side, which is what the scheduled Action does.
+Debug helpers: `?src=wzsabre` selects the source; `?demo=1` starts a slow 2-mile
+demo loop; `?worker=http://127.0.0.1:8787` overrides the Worker URL for local
+testing without editing `js/config.js`.
 
-`scripts/regions.json` holds 90 coverage centres in two tiers:
-
-- **home** (Monroe, LA and the I-20 / I-49 / I-55 corridor) refreshes on every pass;
-- **national** (every US metro over ~200k people) rotates through a per-run budget.
-  Waze rate-limits the RT command endpoint per account ("quota exceeded"), so
-  queries are paced and only a slice of the country is fetched each pass. With the
-  observed run rate a national metro comes back every few hours; the sheet shows
-  the age of the nearest area and stale pins are marked.
-
-Outside those, tap **Request coverage here** in the amber banner. That opens a
-pre-filled GitHub issue; a bot workflow fetches that exact point, adds it to the
-feed, comments and closes the issue. The area then stays live for a week. You need
-a GitHub account for that one step.
-
-To make a city permanent, add it to `scripts/regions.json`:
-
-```json
-{ "name": "Cedar Rapids, IA", "lat": 41.9779, "lon": -91.6656, "radiusKm": 40, "tier": "home" }
-```
-
-## How it works
-
-```
-scripts/waze_rt.py      Waze realtime protocol: anonymous register, login,
-                        MapDisplayed viewport queries, protobuf decode
-scripts/fetch.py        pipelines, rotating coverage, ExCam cameras, feed.json
-scripts/regions.json    coverage centres
-data/feed.json          alerts + per-area freshness (generated by the Action)
-data/cameras-us.json    ExCam US subset (generated weekly)
-js/app.js               map, markers, pills, radius logic, sources UI
-.github/workflows/      refresh every 10 min, coverage requests from issues
-```
-
-Waze's protocol is stateful: alerts arrive as `AddAlertAction` deltas and removals
-as `RmAlert,<uuid>`, so each run uses a short-lived session, merges the deltas and
-keeps results per area with a timestamp. Freshness is shown per pin and per region.
-One anonymous Waze account is reused between runs (stored in the Actions cache, not
-in the repo) because Waze limits registrations per device per day. Positions sent to
-Waze are jittered by up to 500 m.
-
-The Waze client is a clean-room implementation written for this project. The
-wzSabre pipeline follows the MIT-licensed `highway-radar-sabre-plus` recipe that
-wzSabre itself uses (five shrinking viewports, delta merge). The app itself is
-plain HTML/CSS/JS with a vendored Leaflet 1.9.4.
-
-## Data limits, honestly
-
-- Crowd reports are hints. A pin can be minutes old, wrong, or already gone.
-- Waze RT is an internal app protocol, not a public API. It can change without
-  notice; the Action logs will say so.
-- Cameras come from ExCam, a community database. Rural areas are thin; the US
-  subset has ~12k cameras against hundreds of thousands of intersections.
-- `Traffic.json` and `wzSabre` see the same Waze reports; they differ in viewport
-  strategy, so one may find a report the other missed. Neither is "more correct".
-- Apple Maps community speed checks and Google Maps traffic have no free public
-  feed. Nothing here scrapes them.
-
-## Run it locally
+## Local development
 
 ```sh
 python -m http.server 8123
-# open http://127.0.0.1:8123/?lat=32.5093&lon=-92.1193
-python scripts/fetch.py            # refresh the feed with your own IP
-python scripts/fetch.py --area 29.95,-90.07,"New Orleans, LA"
+# open http://127.0.0.1:8123/?lat=32.5093&lon=-92.1193&worker=http://127.0.0.1:8787
+python scripts/fetch.py --force     # rebuild data/cameras-us.json from ExCam
 ```
 
-No dependencies beyond Python 3.11+ and the standard library.
+For a local Worker, `npx wrangler dev worker/worker.js --port 8787` (or deploy a
+test Worker) works with the `?worker=` URL override. The static site itself has
+no build step; Leaflet 1.9.4 is vendored in `assets/leaflet/`. Python 3.11+ with
+the standard library is enough for the camera script.
 
-## Deploy
+## Google Maps and Apple Maps — honestly
 
-1. Push this repo to GitHub (public — free Pages).
-2. Settings → Pages → Source: **GitHub Actions**.
-3. Run the `refresh feed` workflow once, or wait for the ten-minute schedule.
+- **Google Maps traffic / incidents:** there is no free public incidents API.
+  The JavaScript API traffic layer requires a billed Google Maps key and draws
+  coloured road speeds; it does not return a list of incidents to plot. Nothing
+  here scrapes Google Maps, and **speed traps are not taken from Google Maps**.
+- **Apple Maps traffic / speed traps:** Apple's community speed-check reports are
+  not exposed by any public API. MapKit JS requires an Apple Developer Program
+  membership and still does not return Waze-style speed-trap pins. Nothing here
+  scrapes Apple Maps.
+- If you later have a paid key for a provider that exposes incidents, the
+  Worker could be extended with that connector; the current free build uses Waze
+  RT via the selected `Traffic.json` or `wzSabre` recipe.
 
-The workflow stages the site into `_site/` and deploys it as a Pages artifact, so
-the data files never bloat git history and the Waze session never ships.
+## Data limits
+
+- Crowd reports are hints. A pin can be minutes old, wrong, or already gone.
+- Waze RT is an internal app protocol, not a public API. It can change without
+  notice; the Worker response/error banner will say so.
+- Waze rate-limits the RT command endpoint per account ("quota exceeded").
+  `wzSabre` uses five queries per refresh; `Traffic.json` uses one. If quotas
+  bite, switch to `Traffic.json` or space out refreshes.
+- Cameras come from ExCam, a community database. Rural areas are thin; the US
+  subset has ~12k cameras against hundreds of thousands of intersections.
+- `Traffic.json` and `wzSabre` see the same Waze reports but use different
+  viewport strategies. Only one is active at a time; neither is "more correct".
+- On-demand requests are only made while the page is open. Closing the page or
+  losing location stops fetching.
 
 ## Privacy
 
-No analytics, no cookies, no tracking. Your position stays in the browser
-(`localStorage`) and is only used locally; the data feed is the same for everyone.
+No analytics, no cookies, no tracking pixels, no personal accounts. Your
+position stays in this browser's `localStorage` and is sent to your Worker only
+to answer your own request; the Worker does not store visitor positions. The
+client location sent with Waze login/register is jittered by up to 500 m, while
+the 5-mile viewport is queried around the requested point. Cloudflare and Waze
+still see the network requests needed to answer the query. No position data is
+committed to the repo or put in the Pages feed (there is no alert feed file any
+more).

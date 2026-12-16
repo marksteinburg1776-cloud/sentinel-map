@@ -1,4 +1,4 @@
-# Waze anonymous account + area state (never publish this)
+# Local scratch state left from the old scheduled fetcher (never publish)
 state/
 # Large generated camera database; the Action caches it instead of committing
 data/cameras-us.json

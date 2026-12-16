@@ -1,15 +1,24 @@
-/* Sentinel Map — static map app for police, traffic and camera alerts.
-   Data is produced by .github/workflows/refresh.yml (Waze RT + ExCam). */
+/* Sentinel Map — on-demand live map for police, traffic and camera alerts.
+   Every open map asks the Cloudflare Worker (worker/worker.js) for alerts
+   within 5 miles of the shown position, from the one selected Waze source,
+   and repeats every 30 seconds. Nothing is scheduled or prefetched. */
 
 (function () {
   "use strict";
 
-  const FEED_URL = "data/feed.json";
+  const URL_PARAMS = new URLSearchParams(location.search);
   const CAMS_URL = "data/cameras-us.json";
+  const WORKER_URL = String(
+    URL_PARAMS.get("worker") ||
+    (window.SENTINEL_CONFIG && window.SENTINEL_CONFIG.workerUrl) ||
+    ""
+  ).replace(/\/+$/, "");
   const MI = 1609.344;
+  const FETCH_RADIUS_MI = 5;
   const POLICE_ALERT_MI = 3;
-  const REFRESH_MS = 60000;
+  const REFRESH_MS = 30000;
   const STORE = "sentinel.v1.";
+  const SOURCES = ["trafficjson", "wzsabre"];
 
   const TYPE_LABEL = {
     POLICE_VISIBLE: "Police visible",
@@ -55,23 +64,29 @@
 
   const $ = (id) => document.getElementById(id);
 
+  const savedSrc = localStorage.getItem(STORE + "src");
+  const savedRadius = Number(localStorage.getItem(STORE + "radius") || FETCH_RADIUS_MI);
   const S = {
     feed: null,
     feedAt: 0,
+    fetchError: null,
+    errorCode: null,
+    fetching: false,
+    lastFetchStart: 0,
+    lastFetchCenter: null,
     cams: null,
     camsAt: 0,
     pos: null,
     follow: true,
     armSetLoc: false,
-    policeSrc: localStorage.getItem(STORE + "src") || "trafficjson",
-    radiusMi: Number(localStorage.getItem(STORE + "radius") || 3),
+    source: SOURCES.includes(savedSrc) ? savedSrc : "trafficjson",
+    radiusMi: savedRadius === 3 ? 3 : FETCH_RADIUS_MI,
     night: localStorage.getItem(STORE + "night") !== "day",
     layers: {
       police: localStorage.getItem(STORE + "l.police") !== "0",
       traffic: localStorage.getItem(STORE + "l.traffic") !== "0",
       speed: localStorage.getItem(STORE + "l.speed") !== "0",
       red: localStorage.getItem(STORE + "l.red") !== "0",
-      coverage: localStorage.getItem(STORE + "l.cover") === "1",
     },
     sound: localStorage.getItem(STORE + "sound") !== "0",
     voice: localStorage.getItem(STORE + "voice") === "1",
@@ -79,12 +94,15 @@
     demoAngle: 0,
   };
 
-  let map, youMarker, radiusCircle, alertLayer, cameraLayer, coverageLayer;
+  let map, youMarker, radiusCircle, alertLayer, cameraLayer;
   let alertMarkers = [];
   let pillEls = new Map();
   let lastPills = new Set();
+  let alertedPolice = new Set();
   let audioCtx = null;
-  let refreshTimer = null;
+  let activeController = null;
+  let activeRequest = 0;
+  let fetchDebounce = null;
   let moveTimer = null;
 
   const hav = (a, b, c, d) => {
@@ -198,16 +216,17 @@
 
     alertLayer = L.layerGroup().addTo(map);
     cameraLayer = L.layerGroup().addTo(map);
-    coverageLayer = L.layerGroup().addTo(map);
 
-    const url = new URLSearchParams(location.search);
+    const url = URL_PARAMS;
     const saved = JSON.parse(localStorage.getItem(STORE + "pos") || "null");
     const lat = Number(url.get("lat") || (saved && saved.lat) || 32.5093);
     const lon = Number(url.get("lon") || (saved && saved.lon) || -92.1193);
     map.setView([lat, lon], saved || url.get("lat") ? 14 : 12);
 
-    if (url.get("src") === "trafficjson" || url.get("src") === "wzsabre") {
-      S.policeSrc = url.get("src");
+    const urlSrc = url.get("src");
+    if (SOURCES.includes(urlSrc)) {
+      S.source = urlSrc;
+      store("src", urlSrc);
     }
     if (saved && !url.get("lat")) {
       S.pos = { lat: saved.lat, lon: saved.lon, acc: saved.acc || null, src: "saved" };
@@ -220,7 +239,6 @@
     map.on("moveend zoomend", () => {
       scheduleCameraRefresh();
       scheduleAlertRefresh();
-      updateCoverageBanner();
     });
     map.on("dragstart", () => { S.follow = false; });
 
@@ -282,8 +300,42 @@
     updateLocationCard();
     updatePills(true);
     updateCounts();
-    updateCoverageBanner();
     runCollision();
+    schedulePositionFetch(source === "manual");
+  }
+
+  // Fetch only when there is a position and only if we have no feed yet, moved
+  // enough to matter, or the user just placed themselves somewhere new.
+  function schedulePositionFetch(force) {
+    if (!S.pos || !WORKER_URL) {
+      updateLive();
+      updateCoverageBanner();
+      return;
+    }
+    const moved = S.lastFetchCenter
+      ? hav(S.lastFetchCenter.lat, S.lastFetchCenter.lon, S.pos.lat, S.pos.lon) / MI
+      : Infinity;
+    if (S.fetching) {
+      if (force || moved > 2) {
+        activeRequest++;
+        if (activeController) activeController.abort();
+        activeController = null;
+        S.fetching = false;
+      } else {
+        return;
+      }
+    }
+    const now = Date.now();
+    if (!force) {
+      if (!S.feed && S.lastFetchStart && now - S.lastFetchStart < REFRESH_MS - 2000) return;
+      if (S.feedAt && moved < 0.75) return;
+      if (!S.lastFetchStart || now - S.lastFetchStart < 8000) return;
+    }
+    clearTimeout(fetchDebounce);
+    fetchDebounce = setTimeout(() => {
+      fetchDebounce = null;
+      loadFeed();
+    }, force ? 40 : 300);
   }
 
   function updateLocationCard() {
@@ -359,28 +411,67 @@
   /* ------------------------------------------------------------- data load */
 
   async function loadFeed() {
+    if (!WORKER_URL || !S.pos) { updateLive(); return; }
+    if (S.fetching) return;
+
+    const reqId = ++activeRequest;
+    const src = S.source;
+    const center = { lat: S.pos.lat, lon: S.pos.lon };
+    S.fetching = true;
+    S.lastFetchStart = Date.now();
+    S.lastFetchCenter = center;
+    S.errorCode = null;
+    updateLive();
+    updateCoverageBanner();
+
+    const ctrl = new AbortController();
+    activeController = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 45000);
+
     try {
-      const res = await fetch(FEED_URL + "?t=" + Date.now(), { cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
-      S.feed = data;
-      S.feedAt = Date.now();
-      store("feed", JSON.stringify(data));
-      store("feedAt", S.feedAt);
-      rebuildAll();
-      updateLive();
-    } catch (e) {
-      const cached = localStorage.getItem(STORE + "feed");
-      if (cached && !S.feed) {
-        try {
-          S.feed = JSON.parse(cached);
-          S.feedAt = Number(localStorage.getItem(STORE + "feedAt")) || 0;
-          rebuildAll();
-          setLive("warn", "Offline · cached feed");
-          return;
-        } catch (err) { /* ignore */ }
+      const res = await fetch(WORKER_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src }),
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* not JSON */ }
+      if (reqId !== activeRequest || src !== S.source) return;
+      if (!res.ok || !data || !data.ok) {
+        const err = new Error((data && (data.message || data.error)) || ("Live backend returned HTTP " + res.status));
+        err.code = (data && data.error) || "backend_http";
+        throw err;
       }
-      setLive("off", "Feed unavailable");
+      S.feed = {
+        generated: Number(data.generated) || Date.now(),
+        src,
+        alerts: Array.isArray(data.alerts) ? data.alerts : [],
+        total: Number(data.total) || 0,
+        radiusMi: data.radiusMi || FETCH_RADIUS_MI,
+        center,
+      };
+      S.feedAt = Date.now();
+      S.fetchError = null;
+      S.errorCode = null;
+    } catch (e) {
+      if (reqId !== activeRequest) return;
+      S.errorCode = (e && e.code) || "network";
+      if (e && e.name === "AbortError") {
+        S.errorCode = "timeout";
+        S.fetchError = "timeout";
+      } else {
+        S.fetchError = (e && e.message) || "network";
+        if (/quota/i.test(S.fetchError)) S.errorCode = "quota";
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (reqId === activeRequest) {
+        S.fetching = false;
+        activeController = null;
+        rebuildAll();
+      }
     }
   }
 
@@ -398,13 +489,49 @@
     }
   }
 
+  function ageShort(ms) {
+    const sec = Math.max(0, Math.round(ms / 1000));
+    if (sec < 15) return "just now";
+    if (sec < 60) return sec + " s ago";
+    const min = Math.round(sec / 60);
+    if (min < 60) return min + " min ago";
+    const hr = Math.round(min / 60);
+    return hr + " hr ago";
+  }
+
+  function shortError(code, message) {
+    switch (code) {
+      case "quota": return "Waze rate limit; retrying";
+      case "timeout": return "live backend timed out";
+      case "bad_source": return "unknown source";
+      case "bad_position": return "bad location";
+      case "upstream": {
+        const m = String(message || "").trim();
+        return m && m !== "upstream" ? "Waze upstream error (" + m.slice(0, 90) + ")" : "Waze upstream error";
+      }
+      case "network": return "cannot reach live backend";
+      default: {
+        const m = String(message || "").trim();
+        return m ? m.slice(0, 100) : "unknown error";
+      }
+    }
+  }
+
   function updateLive() {
-    if (!S.feed) return;
-    const gen = S.feed.generated || S.feedAt;
-    const age = Date.now() - gen;
-    if (age < 75 * 60000) setLive("ok", "Live · updated " + ageText(gen));
-    else if (age < 6 * 3600000) setLive("warn", "Feed is " + ageText(gen));
-    else setLive("off", "Feed is " + ageText(gen));
+    if (!WORKER_URL) { setLive("off", "On-demand backend not configured"); return; }
+    if (!S.pos) { setLive("warn", "Waiting for location"); return; }
+    if (S.fetching && !S.feed) { setLive("warn", "Fetching within 5 mi…"); return; }
+    if (S.fetchError) {
+      if (S.feed && S.feedAt) setLive("warn", "Refresh failed · showing " + ageShort(Date.now() - S.feedAt));
+      else setLive("off", "No live data · retrying");
+      return;
+    }
+    if (!S.feed || !S.feedAt) { setLive("warn", "Waiting for first fetch…"); return; }
+    const age = Math.max(0, Date.now() - S.feedAt);
+    if (S.fetching) setLive("ok", "Live · 5 mi · refreshing…");
+    else if (age < 50000) setLive("ok", "Live · 5 mi · updated " + ageShort(age));
+    else if (age < 300000) setLive("warn", "Live · 5 mi · updated " + ageShort(age));
+    else setLive("off", "Data is " + ageShort(age) + " old");
   }
 
   function setLive(kind, text) {
@@ -417,20 +544,19 @@
 
   function policeItems() {
     if (!S.feed) return [];
-    return S.feed.alerts.filter((a) => a.kind === "police" && a.src === S.policeSrc);
+    return S.feed.alerts.filter((a) => a.kind === "police");
   }
 
   function trafficItems() {
     if (!S.feed) return [];
     const byId = new Map();
     for (const a of S.feed.alerts) {
-      if (a.kind !== "traffic") continue;
-      const cur = byId.get(a.id);
-      if (!cur || (cur.src === "trafficjson" && a.src === "wzsabre")) byId.set(a.id, a);
+      if (a.kind !== "traffic" || byId.has(a.id)) continue;
+      byId.set(a.id, a);
     }
-    // The two pipelines often carry the same report under different ids; keep
-    // the wzSabre copy and drop anything sitting on top of it.
-    const list = Array.from(byId.values()).sort((a, b) => (a.src === "wzsabre" ? -1 : 1));
+    const list = Array.from(byId.values()).sort((a, b) => (b.t || 0) - (a.t || 0));
+    // Waze often repeats the same hazard/jam a few metres apart. Never stack
+    // two traffic pins on one spot.
     const kept = [];
     for (const a of list) {
       const twin = kept.some((k) => k.cls === a.cls && k.sub === a.sub &&
@@ -444,20 +570,20 @@
     if (!S.feed) return [];
     const seen = new Map();
     for (const a of S.feed.alerts) {
-      if (a.kind !== "camera") continue;
-      if (!seen.has(a.id)) seen.set(a.id, a);
+      if (a.kind !== "camera" || seen.has(a.id)) continue;
+      seen.set(a.id, a);
     }
     return Array.from(seen.values());
   }
 
   function itemSource(a) {
-    return SRC_LABEL[a.src] || a.src || "Waze";
+    return SRC_LABEL[a.src] || SRC_LABEL[S.source] || "Waze";
   }
 
   function sourceNote() {
-    return S.policeSrc === "trafficjson"
-      ? "Traffic.json recipe: one wide MapDisplayed viewport per city, decoded from Waze's protobuf feed. Thinner detail, closer to what the template does."
-      : "wzSabre recipe: five shrinking viewports per city and merged add/remove deltas. Usually the denser of the two.";
+    return S.source === "trafficjson"
+      ? "Traffic.json recipe: one wide 5-mile MapDisplayed viewport per request. Fewer Waze queries; closer to the original template."
+      : "wzSabre recipe: five shrinking viewports inside the same 5 miles, merged add/remove deltas. Denser detail, more Waze queries.";
   }
 
   /* ------------------------------------------------------------- markers */
@@ -705,9 +831,6 @@
         el = makePill(a);
         pillEls.set(key, el);
         tray.appendChild(el);
-        if (announce && lastPills.size && a.kind === "police" && !lastPills.has(key)) {
-          alertNewPolice(a);
-        }
       }
       const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
       const bearing = bearingTo(S.pos.lat, S.pos.lon, a.lat, a.lon);
@@ -733,18 +856,33 @@
         pillEls.delete(key);
       }
     }
+    if (announce) announcePolice(shown);
     lastPills = nowIn;
   }
 
-  function alertNewPolice(a) {
-    // A police report only speaks up inside three miles of the pin; the pill
-    // itself stays on screen while it is inside the selected radius.
-    const dist = S.pos ? hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344 : null;
-    if (dist !== null && dist > POLICE_ALERT_MI) return;
+  // A police report notifies once when it is (or comes) within 3 miles of the
+  // viewer, whether the selected pill radius is 3 or 5 miles.
+  function announcePolice(shown) {
+    if (!S.pos) return;
+    const fresh = [];
+    for (const a of shown) {
+      if (a.kind !== "police") continue;
+      const key = pillKey(a);
+      if (alertedPolice.has(key)) continue;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      if (dist > POLICE_ALERT_MI) continue;
+      alertedPolice.add(key);
+      fresh.push({ a, dist });
+    }
+    if (!fresh.length) return;
+    fresh.sort((x, y) => x.dist - y.dist);
     if (S.sound) chime();
     if (S.voice && "speechSynthesis" in window) {
       try {
-        const u = new SpeechSynthesisUtterance("Police reported" + (dist !== null ? ", " + dist.toFixed(1) + " miles away" : " nearby"));
+        const text = fresh.length === 1
+          ? "Police reported, " + fresh[0].dist.toFixed(1) + " miles away."
+          : fresh.length + " police reports within 3 miles. Nearest, " + fresh[0].dist.toFixed(1) + " miles away.";
+        const u = new SpeechSynthesisUtterance(text);
         u.rate = 1.02;
         speechSynthesis.speak(u);
       } catch (e) { /* ignore */ }
@@ -798,148 +936,121 @@
     $("countCams").textContent = cams;
   }
 
-  /* --------------------------------------------------------------- coverage */
+  /* ----------------------------------------------------- status banner --- */
 
-  function nearestRegion() {
-    if (!S.feed || !S.feed.regions || !S.pos) return null;
-    let best = null;
-    for (const r of S.feed.regions) {
-      const d = hav(S.pos.lat, S.pos.lon, r.lat, r.lon);
-      if (!best || d < best.d) best = { ...r, d };
+  function setBannerLink(text, href, handler) {
+    const link = $("coverageLink");
+    if (!link) return;
+    link.textContent = text;
+    link.href = href;
+    link.onclick = handler || null;
+    if (handler) {
+      link.target = "_self";
+      link.removeAttribute("rel");
+    } else {
+      link.target = "_blank";
+      link.rel = "noopener";
     }
-    return best;
-  }
-
-  function regionFetchedAt(r) {
-    const srcs = r.srcs || {};
-    const at = srcs[S.policeSrc] || Math.max.apply(null, Object.values(srcs).concat([r.fetchedAt || 0]));
-    return at || 0;
-  }
-
-  function requestUrl() {
-    const label = S.pos ? "Near " + S.pos.lat.toFixed(3) + ", " + S.pos.lon.toFixed(3) : "New area";
-    const body = [
-      "Please add live coverage for this spot.",
-      "",
-      "lat: " + (S.pos ? S.pos.lat.toFixed(5) : ""),
-      "lon: " + (S.pos ? S.pos.lon.toFixed(5) : ""),
-      "label: " + label,
-      "",
-      "The bot will fetch police, traffic and cameras for this point and add it to the feed.",
-    ].join("\n");
-    return repoBase() + "/issues/new?title=" + encodeURIComponent("Coverage request: " + label) +
-      "&body=" + encodeURIComponent(body) + "&labels=coverage";
   }
 
   function updateCoverageBanner() {
     const banner = $("coverageBanner");
     if (!banner) return;
-    if (!S.feed || !S.pos || !S.feed.regions || !S.feed.regions.length) {
-      banner.hidden = true;
-      return;
-    }
-    const r = nearestRegion();
-    if (!r) { banner.hidden = true; return; }
 
-    const reach = (r.radiusKm || 40) + 70;
-    if (r.d > reach) {
+    if (!WORKER_URL) {
       banner.hidden = false;
       $("coverageText").textContent =
-        "No live coverage within " + Math.round(reach / 1.609344) + " mi. Nearest covered city is " +
-        r.name + ", " + Math.round(r.d / 1.609344) + " mi away.";
-      $("coverageLink").textContent = "Request coverage here";
-      $("coverageLink").href = requestUrl();
+        "On-demand live data needs the bundled Cloudflare Worker (worker/worker.js). " +
+        "Deploy it once, then put its https://…workers.dev URL in js/config.js.";
+      setBannerLink("Setup guide", repoBase() + "/blob/main/README.md#deploy", null);
       return;
     }
+    if (!S.pos) { banner.hidden = true; return; }
 
-    const age = Date.now() - regionFetchedAt(r);
-    if (age > 75 * 60000) {
+    if (S.fetchError) {
       banner.hidden = false;
+      const prefix = S.feedAt ? "Showing alerts from " + ageShort(Date.now() - S.feedAt) + ". " : "";
+      const detail = shortError(S.errorCode, S.fetchError);
       $("coverageText").textContent =
-        r.name + " feed was last refreshed " + ageText(regionFetchedAt(r)) +
-        ". The next scheduled pass replaces it; pins from the old pass are marked stale.";
-      $("coverageLink").textContent = "Coverage list";
-      $("coverageLink").href = repoBase() + "/edit/main/scripts/regions.json";
+        prefix + "On-demand refresh failed: " + detail + ". Retrying automatically every 30 s.";
+      setBannerLink("Retry now", "#", (e) => {
+        e.preventDefault();
+        if (!S.fetching) loadFeed();
+      });
       return;
     }
     banner.hidden = true;
-  }
-
-  function rebuildCoverage() {
-    coverageLayer.clearLayers();
-    if (!S.feed || !S.feed.regions) return;
-    if (!S.layers.coverage) return;
-    for (const r of S.feed.regions) {
-      L.circle([r.lat, r.lon], {
-        radius: (r.radiusKm || 40) * 1000,
-        color: "#7dd3fc",
-        weight: 1,
-        opacity: 0.5,
-        fillColor: "#38bdf8",
-        fillOpacity: 0.04,
-        interactive: false,
-        dashArray: "3 7",
-      }).addTo(coverageLayer);
-    }
   }
 
   /* --------------------------------------------------------------- rebuild */
 
   function rebuildAll() {
     rebuildAlerts();
-    rebuildCoverage();
     updateCounts();
-    updatePills(false);
+    updatePills(true);
     updateCoverageBanner();
     updateSourceUI();
     refreshCameras();
+    updateLive();
   }
 
   /* --------------------------------------------------------------- UI */
 
-  function setPoliceSource(src) {
-    S.policeSrc = src;
+  function setSource(src) {
+    if (!SOURCES.includes(src) || src === S.source) {
+      updateSourceUI();
+      return;
+    }
+    // One source at a time: cancel any request for the old source, drop its
+    // alerts, then ask the worker for the newly selected source only.
+    S.source = src;
     store("src", src);
+    activeRequest++;
+    if (activeController) activeController.abort();
+    activeController = null;
+    S.fetching = false;
+    S.feed = null;
+    S.feedAt = 0;
+    S.fetchError = null;
+    S.errorCode = null;
+    S.lastFetchCenter = null;
+    S.lastFetchStart = 0;
+    alertedPolice.clear();
+    lastPills = new Set();
     updateSourceUI();
-    rebuildAlerts();
-    updatePills(true);
-    updateCounts();
+    rebuildAll();
+    loadFeed();
   }
 
   function updateSourceUI() {
-    document.querySelectorAll("#policeSource button").forEach((b) => {
-      b.classList.toggle("on", b.dataset.src === S.policeSrc);
-      b.setAttribute("aria-checked", b.dataset.src === S.policeSrc ? "true" : "false");
+    document.querySelectorAll("#sourceSeg button").forEach((b) => {
+      b.classList.toggle("on", b.dataset.src === S.source);
+      b.setAttribute("aria-checked", b.dataset.src === S.source ? "true" : "false");
     });
-    $("policeSourceNote").textContent = sourceNote();
+    $("sourceNote").textContent = sourceNote();
 
     $("tgPolice").checked = S.layers.police;
     $("tgTraffic").checked = S.layers.traffic;
     $("tgSpeed").checked = S.layers.speed;
     $("tgRed").checked = S.layers.red;
-    $("tgCoverage").checked = S.layers.coverage;
     $("tgSound").checked = S.sound;
     $("tgVoice").checked = S.voice;
     document.querySelectorAll("#radiusSeg button").forEach((b) => {
       b.classList.toggle("on", Number(b.dataset.mi) === S.radiusMi);
     });
 
-    if (S.feed) {
-      const n = S.feed.regions.length;
-      const home = S.feed.regions.filter((r) => r.tier === "home").map((r) => r.name.split(",")[0]);
-      const nearest = nearestRegion();
-      const parts = [];
-      parts.push(n + " coverage areas live");
-      if (nearest) {
-        parts.push("nearest: " + nearest.name + " (" + Math.round(nearest.d / 1.609344) + " mi, " +
-          ageText(regionFetchedAt(nearest)) + ")");
-      }
-      parts.push("home tier refreshes every run: " + home.slice(0, 6).join(", ") +
-        (home.length > 6 ? " +" + (home.length - 6) : ""));
-      $("coverageInfo").textContent = parts.join(" · ") + ". Cameras are nationwide.";
-      $("requestArea").href = requestUrl();
+    const info = $("coverageInfo");
+    if (!WORKER_URL) {
+      info.textContent = "No backend URL configured. Deploy worker/worker.js to Cloudflare Workers (free), then set workerUrl in js/config.js.";
+    } else if (!S.pos) {
+      info.textContent = "Waiting for a location. Once known, only alerts within 5 miles of that point are fetched, and the request repeats every 30 seconds while this page stays open.";
+    } else if (S.feed) {
+      info.textContent =
+        "Last fetched " + ageShort(Date.now() - S.feedAt) + " for " + S.pos.lat.toFixed(3) + ", " + S.pos.lon.toFixed(3) +
+        " (within 5 mi). Next refresh in up to 30 s while this page stays open. Source: " +
+        (SRC_LABEL[S.source] || S.source) + " only.";
     } else {
-      $("coverageInfo").textContent = "Waiting for the first feed…";
+      info.textContent = "Requesting alerts within 5 miles of your position from " + (SRC_LABEL[S.source] || S.source) + "…";
     }
   }
 
@@ -956,7 +1067,6 @@
   function setLayer(name, on) {
     S.layers[name] = on;
     store("l." + name, on ? "1" : "0");
-    if (name === "coverage") rebuildCoverage();
     if (name === "speed" || name === "red") refreshCameras();
     rebuildAlerts();
     updatePills(true);
@@ -964,12 +1074,11 @@
   }
 
   function setRadius(mi) {
-    S.radiusMi = mi;
-    store("radius", mi);
-    if (radiusCircle) radiusCircle.setRadius(mi * MI);
+    S.radiusMi = mi === 3 ? 3 : FETCH_RADIUS_MI;
+    store("radius", S.radiusMi);
+    if (radiusCircle) radiusCircle.setRadius(S.radiusMi * MI);
     updateSourceUI();
     updatePills(true);
-    updateCoverageBanner();
   }
 
   /* --------------------------------------------------------------- init */
@@ -1010,8 +1119,8 @@
     $("zoomIn").onclick = () => map.zoomIn(1);
     $("zoomOut").onclick = () => map.zoomOut(1);
 
-    document.querySelectorAll("#policeSource button").forEach((b) => {
-      b.onclick = () => setPoliceSource(b.dataset.src);
+    document.querySelectorAll("#sourceSeg button").forEach((b) => {
+      b.onclick = () => setSource(b.dataset.src);
     });
     document.querySelectorAll("#radiusSeg button").forEach((b) => {
       b.onclick = () => setRadius(Number(b.dataset.mi));
@@ -1021,7 +1130,6 @@
     $("tgTraffic").onchange = (e) => setLayer("traffic", e.target.checked);
     $("tgSpeed").onchange = (e) => setLayer("speed", e.target.checked);
     $("tgRed").onchange = (e) => setLayer("red", e.target.checked);
-    $("tgCoverage").onchange = (e) => setLayer("coverage", e.target.checked);
     $("tgSound").onchange = (e) => { S.sound = e.target.checked; store("sound", S.sound); if (S.sound) chime(); };
     $("tgVoice").onchange = (e) => { S.voice = e.target.checked; store("voice", S.voice); };
 
@@ -1036,14 +1144,17 @@
           return;
         }
         const items = kind === "police" ? policeItems() : trafficItems();
-        if (!items.length) { toast("Nothing in the feed for that layer."); return; }
-        if (!S.pos) {
-          map.setView([items[0].lat, items[0].lon], 13);
-        } else {
-          const inr = items.filter(inRadius);
-          if (inr.length) map.setView([inr[0].lat, inr[0].lon], Math.max(map.getZoom(), 13));
-          else map.setView([items[0].lat, items[0].lon], 12);
+        if (!items.length) {
+          toast(kind === "police" ? "No police reports within 5 miles." : "No traffic reports within 5 miles.");
+          return;
         }
+        let target = items[0];
+        if (S.pos) {
+          const p = S.pos;
+          target = items.slice().sort((a, c) => hav(p.lat, p.lon, a.lat, a.lon) - hav(p.lat, p.lon, c.lat, c.lon))[0];
+        }
+        S.follow = false;
+        map.setView([target.lat, target.lon], Math.max(map.getZoom(), 13));
       };
     });
 
@@ -1051,14 +1162,15 @@
       if (!audioCtx) chime();
     }, { once: true });
 
-    const repo = repoBase();
-    if (repo) {
-      $("editRegions").href = repo + "/edit/main/scripts/regions.json";
-      $("coverageLink").href = repo + "/edit/main/scripts/regions.json";
-    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden || !S.pos) return;
+      if (Date.now() - S.lastFetchStart >= REFRESH_MS - 1000) loadFeed();
+    });
+    window.addEventListener("online", () => {
+      if (S.pos) loadFeed();
+    });
 
-    const params = new URLSearchParams(location.search);
-    if (params.get("demo") === "1") setTimeout(toggleDemo, 800);
+    if (URL_PARAMS.get("demo") === "1") setTimeout(toggleDemo, 800);
   }
 
   function repoBase() {
@@ -1077,7 +1189,6 @@
     updateLocationCard();
 
     if (!S.pos) {
-      // Center on the first coverage city until a position is known.
       const fallback = { lat: 32.5093, lon: -92.1193 };
       map.setView([fallback.lat, fallback.lon], 12);
     } else {
@@ -1086,32 +1197,30 @@
       map.setView([S.pos.lat, S.pos.lon], 14);
     }
 
-    loadFeed().then(() => {
-      if (!S.pos && S.feed && S.feed.regions && S.feed.regions[0]) {
-        const r = S.feed.regions[0];
-        map.setView([r.lat, r.lon], 12);
-        updateCoverageBanner();
-      }
-      updateSourceUI();
-    });
     loadCams();
+    updateSourceUI();
+    updateLive();
+    updateCoverageBanner();
 
     if (!S.pos) {
-      // Try geolocation once; if it fails the user can tap Set location.
+      // Ask for GPS once; if it fails the user can tap Set location or drag
+      // the blue dot. No position means no request to the backend.
       startGPS();
     } else {
-      updateCoverageBanner();
+      loadFeed();
     }
 
-    refreshTimer = setInterval(() => {
-      loadFeed();
+    setInterval(() => {
+      if (S.pos) loadFeed();
       if (!S.cams || Date.now() - S.camsAt > 24 * 3600 * 1000) loadCams();
     }, REFRESH_MS);
 
     setInterval(() => {
       updateLive();
+      updateCoverageBanner();
+      updateSourceUI();
       if (S.pos) updatePills(false);
-    }, 30000);
+    }, 5000);
   }
 
   if (document.readyState === "loading") {

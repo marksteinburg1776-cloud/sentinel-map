@@ -1,0 +1,69 @@
+name: deploy site
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Only the free ExCam camera database is refreshed weekly. Police/traffic
+    # alerts are never fetched on a schedule: the Worker queries Waze on demand
+    # for each open map, within 5 miles, every 30 seconds.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: sentinel-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore camera cache
+        uses: actions/cache/restore@v6
+        with:
+          path: data/cameras-us.json
+          key: sentinel-cameras-${{ github.run_id }}
+          restore-keys: |
+            sentinel-cameras-
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Refresh ExCam camera database
+        run: python scripts/fetch.py
+
+      - name: Stage the site
+        run: |
+          mkdir -p _site
+          cp -r index.html css js assets data _site/
+          touch _site/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Save camera cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: data/cameras-us.json
+          key: sentinel-cameras-${{ github.run_id }}
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

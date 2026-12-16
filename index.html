@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#070b10">
 <meta name="color-scheme" content="dark">
-<meta name="description" content="Live police reports, speed and red-light cameras, and traffic incidents on a full-screen map built for the Tesla Model 3 browser.">
+<meta name="description" content="Live police reports, speed and red-light cameras, and traffic incidents within 5 miles, refreshed every 30 seconds on demand, for the Tesla Model 3 browser.">
 <meta property="og:title" content="Sentinel Map">
 <meta property="og:description" content="Police, cameras and traffic incidents on a car-screen map. Three-mile alert pills with direction arrows.">
 <meta property="og:image" content="assets/preview.png">
@@ -92,16 +92,16 @@
 
   <div class="sheet-body">
     <div class="group">
-      <div class="group-title">Police source <span class="hint">one at a time</span></div>
-      <div class="seg" id="policeSource" role="radiogroup">
+      <div class="group-title">Alert source <span class="hint">one at a time · police + traffic</span></div>
+      <div class="seg" id="sourceSeg" role="radiogroup">
         <button type="button" data-src="trafficjson" role="radio">
-          <b>Traffic.json</b><small>Waze RT · single viewport</small>
+          <b>Traffic.json</b><small>Waze RT · 1 viewport within 5 mi</small>
         </button>
         <button type="button" data-src="wzsabre" role="radio">
-          <b>wzSabre</b><small>Waze RT · 5-ring detail</small>
+          <b>wzSabre</b><small>Waze RT · 5 viewports within 5 mi</small>
         </button>
       </div>
-      <p class="note" id="policeSourceNote"></p>
+      <p class="note" id="sourceNote"></p>
     </div>
 
     <div class="group">
@@ -111,7 +111,6 @@
         <label class="toggle"><input type="checkbox" id="tgTraffic" checked><span class="dot traffic"></span>Traffic</label>
         <label class="toggle"><input type="checkbox" id="tgSpeed" checked><span class="dot speed"></span>Speed cameras</label>
         <label class="toggle"><input type="checkbox" id="tgRed" checked><span class="dot red"></span>Red-light cameras</label>
-        <label class="toggle"><input type="checkbox" id="tgCoverage"><span class="dot cover"></span>Coverage areas</label>
       </div>
     </div>
 
@@ -120,7 +119,6 @@
       <div class="seg small" id="radiusSeg">
         <button type="button" data-mi="3">3 mi</button>
         <button type="button" data-mi="5">5 mi</button>
-        <button type="button" data-mi="8">8 mi</button>
       </div>
       <label class="toggle sound"><input type="checkbox" id="tgSound" checked><span class="dot sound"></span>Chime when police enters range</label>
       <label class="toggle sound"><input type="checkbox" id="tgVoice"><span class="dot voice"></span>Speak police alerts</label>
@@ -129,39 +127,39 @@
     <div class="group">
       <div class="group-title">Sources</div>
       <ul class="sources">
-        <li><b>Traffic.json</b><span>Waze realtime app protocol (RT), anonymous session. One broad MapDisplayed viewport per region.</span><em class="ok">live</em></li>
-        <li><b>wzSabre</b><span>Waze RT via the wzSabre / highway-radar-sabre-plus recipe: five shrinking viewports, merged deltas.</span><em class="ok">live</em></li>
-        <li><b>Waze traffic</b><span>Accidents, hazards, jams and closures from the same Waze feed; each pin keeps its reporting source.</span><em class="ok">live</em></li>
+        <li><b>Traffic.json</b><span>Waze realtime app protocol (RT), anonymous session. One wide MapDisplayed viewport around your position, fetched on demand.</span><em class="ok">live</em></li>
+        <li><b>wzSabre</b><span>Waze RT via the wzSabre / highway-radar-sabre-plus recipe: five shrinking viewports inside the same 5 miles, merged deltas.</span><em class="ok">live</em></li>
+        <li><b>Waze traffic</b><span>Accidents, hazards, jams and closures from the same selected source; each pin keeps its reporting source.</span><em class="ok">live</em></li>
         <li><b>ExCam cameras</b><span>wzSabre's free world camera database, US subset (~12k speed and red-light cameras).</span><em class="ok">live</em></li>
-        <li><b>Apple Maps</b><span>Checked maps.apple.com. Apple has no public feed for community speed checks; MapKit requires an Apple developer JWT. Not included.</span><em class="no">unavailable</em></li>
-        <li><b>Google Maps</b><span>No free incidents/traffic API; the traffic layer needs a billed Maps JavaScript key. Not included.</span><em class="no">unavailable</em></li>
+        <li><b>Apple Maps</b><span>No free public API for traffic incidents or community speed checks; MapKit requires an Apple Developer membership. Not used — and speed traps are not taken from Google Maps.</span><em class="no">unavailable</em></li>
+        <li><b>Google Maps</b><span>No free public incidents/traffic API; the traffic layer needs a billed Maps JavaScript key. Not included.</span><em class="no">unavailable</em></li>
       </ul>
     </div>
 
     <div class="group">
-      <div class="group-title">Coverage</div>
+      <div class="group-title">On-demand fetching</div>
       <p class="note" id="coverageInfo"></p>
-      <a class="link-btn" id="requestArea" href="https://github.com/" target="_blank" rel="noopener">Request coverage for my location</a>
-      <a class="link-btn" id="editRegions" href="https://github.com/" target="_blank" rel="noopener">Add or move a coverage city</a>
-      <p class="note">The home tier (Monroe and the surrounding corridor) refreshes on every pass. Every other US metro rotates through the same pass and comes back within a few hours - Waze rate-limits its realtime endpoint, so the fetcher paces itself, and GitHub's scheduler can delay a pass. Anywhere else: tap <b>Request coverage</b>, the bot fetches that point once and it joins the live feed.</p>
+      <p class="note">Only fetched while a map page is open, within 5 miles of the shown position, and refreshed every 30 seconds. One source is active at a time, and it supplies both police and traffic. Nothing is scheduled or prefetched for cities; no visitor, no requests.</p>
     </div>
 
     <div class="group">
       <div class="group-title">About the data</div>
       <p class="note">
-        The Waze RT hosts send no CORS headers, and Waze's public live-map endpoint returns 403 at Google's edge,
-        so the browser cannot call Waze directly. A GitHub Action refreshes <code>data/feed.json</code> in the
-        background (home corridor every pass, the rest of the US on a rotating schedule).
-        Police and traffic pins are crowd reports — treat them as hints, not guarantees. Cameras come from ExCam and
-        are only as accurate as that community database.
+        Waze's RT hosts send no CORS headers and its public live-map endpoint returns 403 at Google's edge,
+        so the browser cannot call Waze directly. The page sends only its coordinates and chosen source to the
+        bundled Cloudflare Worker (<code>worker/worker.js</code>), which queries Waze on demand for that 5-mile
+        circle and keeps one anonymous Waze session. Police and traffic pins are crowd reports — treat them as
+        hints, not guarantees. Cameras come from ExCam and are only as accurate as that community database.
       </p>
-      <p class="note privacy">Privacy: the action holds one anonymous Waze account; Waze caps registrations per device per day.
-        Positions sent to Waze are jittered by up to 500 m. No personal account, no tracking pixels, no analytics.</p>
+      <p class="note privacy">Privacy: the worker stores no visitor positions. Your position stays in this browser
+        (and is sent to the worker only to answer your own request); the client location sent on to Waze is
+        jittered by up to 500 m. No personal account, no tracking pixels, no analytics.</p>
     </div>
   </div>
 </section>
 
 <script src="assets/leaflet/leaflet.js"></script>
+<script src="js/config.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>
