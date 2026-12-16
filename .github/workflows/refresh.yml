@@ -2,7 +2,10 @@ name: refresh feed
 
 on:
   schedule:
+    # GitHub's scheduler queues and sometimes delays runs under load, so aim at
+    # two offsets inside every ten-minute window and let concurrency serialize.
     - cron: "*/10 * * * *"
+    - cron: "5,15,25,35,45,55 * * * *"
   workflow_dispatch:
     inputs:
       lat:
@@ -29,10 +32,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Restore Waze session and camera cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             state
@@ -41,7 +44,7 @@ jobs:
           restore-keys: |
             sentinel-state-
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -61,13 +64,13 @@ jobs:
           cp -r index.html css js assets data _site/
           touch _site/.nojekyll
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
       - name: Save Waze session and camera cache
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             state
@@ -82,4 +85,4 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

@@ -74,7 +74,7 @@
 </section>
 
 <div id="coverageBanner" class="coverage-banner" hidden>
-  <div><strong>No live feed here.</strong> <span id="coverageText"></span></div>
+  <div id="coverageText"></div>
   <a id="coverageLink" href="#" target="_blank" rel="noopener">Add this area</a>
 </div>
 
@@ -143,7 +143,7 @@
       <p class="note" id="coverageInfo"></p>
       <a class="link-btn" id="requestArea" href="https://github.com/" target="_blank" rel="noopener">Request coverage for my location</a>
       <a class="link-btn" id="editRegions" href="https://github.com/" target="_blank" rel="noopener">Add or move a coverage city</a>
-      <p class="note">The home tier (Monroe and the surrounding corridor) refreshes on every pass. Every other US metro rotates through the same pass and comes back about once an hour — Waze rate-limits its realtime endpoint, so the fetcher paces itself. Anywhere else: tap <b>Request coverage</b>, the bot fetches that point once and it joins the live feed.</p>
+      <p class="note">The home tier (Monroe and the surrounding corridor) refreshes on every pass. Every other US metro rotates through the same pass and comes back within a few hours - Waze rate-limits its realtime endpoint, so the fetcher paces itself, and GitHub's scheduler can delay a pass. Anywhere else: tap <b>Request coverage</b>, the bot fetches that point once and it joins the live feed.</p>
     </div>
 
     <div class="group">

@@ -7,6 +7,7 @@
   const FEED_URL = "data/feed.json";
   const CAMS_URL = "data/cameras-us.json";
   const MI = 1609.344;
+  const POLICE_ALERT_MI = 3;
   const REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
 
@@ -683,8 +684,8 @@
     let policeCount = 0;
     let trafficCount = 0;
     for (const a of nearby) {
-      if (a.kind === "police" && policeCount < 6) { shown.push(a); policeCount++; }
-      else if (a.kind === "traffic" && trafficCount < 4) { shown.push(a); trafficCount++; }
+      if (a.kind === "police" && policeCount < 8) { shown.push(a); policeCount++; }
+      else if (a.kind === "traffic" && trafficCount < 5) { shown.push(a); trafficCount++; }
     }
 
     for (const a of shown) {
@@ -727,11 +728,14 @@
   }
 
   function alertNewPolice(a) {
+    // A police report only speaks up inside three miles of the pin; the pill
+    // itself stays on screen while it is inside the selected radius.
+    const dist = S.pos ? hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344 : null;
+    if (dist !== null && dist > POLICE_ALERT_MI) return;
     if (S.sound) chime();
     if (S.voice && "speechSynthesis" in window) {
       try {
-        const dist = S.pos ? (hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344).toFixed(1) : null;
-        const u = new SpeechSynthesisUtterance("Police reported" + (dist ? ", " + dist + " miles away" : " nearby"));
+        const u = new SpeechSynthesisUtterance("Police reported" + (dist !== null ? ", " + dist.toFixed(1) + " miles away" : " nearby"));
         u.rate = 1.02;
         speechSynthesis.speak(u);
       } catch (e) { /* ignore */ }
@@ -843,7 +847,8 @@
     if (age > 75 * 60000) {
       banner.hidden = false;
       $("coverageText").textContent =
-        r.name + " was last refreshed " + ageText(regionFetchedAt(r)) + " — the next pass is queued.";
+        r.name + " feed was last refreshed " + ageText(regionFetchedAt(r)) +
+        ". The next scheduled pass replaces it; pins from the old pass are marked stale.";
       $("coverageLink").textContent = "Coverage list";
       $("coverageLink").href = repoBase() + "/edit/main/scripts/regions.json";
       return;

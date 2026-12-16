@@ -6,7 +6,9 @@ A full-screen live map for a car browser (built for a 2020 Tesla Model 3): polic
 reports, speed and red-light cameras, and traffic incidents, with a pill for every
 alert inside a three-mile radius and an arrow pointing at each pin.
 
-Static site on GitHub Pages. A GitHub Action refreshes the data every ten minutes.
+Static site on GitHub Pages. A GitHub Action aims to refresh the data every ten
+minutes (GitHub's free scheduler often runs it less often — the header always shows
+how old the data is).
 
 ![dark map with police and traffic pills](assets/preview.png)
 
@@ -17,7 +19,8 @@ Static site on GitHub Pages. A GitHub Action refreshes the data every ten minute
   Each pill and popup names the source it came from.
 - **Pills inside 3 miles** (configurable 3/5/8) with how long ago the report was
   made, thumbs-up count, street, distance and a compass arrow rotated toward the
-  pin. A pill leaves only when you leave its radius.
+  pin. A pill leaves only when you leave its radius. Police reports chime and speak
+  once you are within three miles of the pin, whatever radius is selected.
 - **Traffic incidents** — accidents, jams, hazards, closures, construction —
   merged across both pipelines, de-duplicated, never stacked on top of each other.
 - **Speed and red-light cameras** from the free wzSabre ExCam database (about
@@ -51,9 +54,9 @@ data has to be produced server-side, which is what the scheduled Action does.
 - **home** (Monroe, LA and the I-20 / I-49 / I-55 corridor) refreshes on every pass;
 - **national** (every US metro over ~200k people) rotates through a per-run budget.
   Waze rate-limits the RT command endpoint per account ("quota exceeded"), so
-  queries are paced and only a slice of the country is fetched each pass; a given
-  metro comes back around once an hour. The sheet shows the age of the nearest
-  area, and stale pins are marked.
+  queries are paced and only a slice of the country is fetched each pass. With the
+  observed run rate a national metro comes back every few hours; the sheet shows
+  the age of the nearest area and stale pins are marked.
 
 Outside those, tap **Request coverage here** in the amber banner. That opens a
 pre-filled GitHub issue; a bot workflow fetches that exact point, adds it to the
