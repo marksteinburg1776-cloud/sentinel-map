@@ -1,33 +1,3 @@
-/* Sentinel Map — live backend (Cloudflare Worker, free plan).
-
-   The map page is static (GitHub Pages). This worker is the only server-side
-   piece: every time a visitor's page asks (every 30 s while it is open), it
-   queries Waze RT for the 5 miles around that visitor's position using ONLY
-   the source the visitor picked in settings:
-
-     wzsabre      five shrinking viewports around the spot (denser catch)
-     trafficjson  one viewport around the spot (the Traffic.json recipe)
-     gmaps        built-in unofficial Google Maps traffic-tile reader: returns
-                  colored road segments (traffic only, never pins or pills)
-     applemaps    built-in Apple Maps traffic reader: samples the Apple Maps website's
-                  driving-directions service along 12 radial routes and returns the
-                  live traffic-coloured road segments (traffic only, no pins or pills)
-     leoflights   LEO flight tracker: reads the public SpectreNav /leoflights feed
-                  and returns flagged aircraft within 10 miles of the visitor
-                  (speed_enforcement >= 50% or road_proximity >= 85%)
-
-   Nothing is scheduled or pre-fetched for cities. No visitor = no requests.
-
-   Deploy: Cloudflare dashboard -> Workers & Pages -> Create -> paste this
-   file -> Deploy. Optional Variables: WAZE_USER / WAZE_PASS (an anonymous
-   Waze account; otherwise the worker registers one and caches it).
-
-   API
-     POST /            body {"lat":30.45,"lon":-91.19,"src":"wzsabre"}
-     GET  /?lat=&lon=&src=
-     GET  /health
-*/
-
 const APP_VERSION = "5.17.1.0";
 const PROTOCOL_VERSION = 234;
 const HOST = "rt-xlb-am.waze.com";
@@ -110,8 +80,6 @@ function json(body, status = 200) {
   });
 }
 
-/* ------------------------------------------------------------- errors --- */
-
 class WazeError extends Error {}
 class QuotaExceeded extends WazeError {}
 class SessionExpired extends Error {}
@@ -128,8 +96,6 @@ function timeoutSignal(ms) {
     return ctrl.signal;
   }
 }
-
-/* ----------------------------------------------------------- protobuf --- */
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -193,7 +159,6 @@ function readVarint(buf, i) {
   }
 }
 
-/** Generic wire decoder -> Map<fieldNo, Array<[wireType, value]>> */
 function parseMessage(buf) {
   const out = new Map();
   let i = 0;
@@ -392,8 +357,6 @@ function toApiAlert(a, src) {
   return out;
 }
 
-/* --------------------------------------------------------- Waze client --- */
-
 class WazeClient {
   constructor(credentials = null, device = null) {
     this.credentials = credentials;
@@ -432,7 +395,7 @@ class WazeClient {
         const m = /^([^=;\s]+)=([^;]*)/.exec(c);
         if (m) this.cookies.set(m[1], m[2]);
       }
-    } catch (e) { /* cookies are best-effort */ }
+    } catch (e) {  }
 
     const buf = new Uint8Array(await res.arrayBuffer());
     if (!res.ok) {
@@ -555,7 +518,7 @@ class WazeClient {
     try {
       raw = await this.post("/rtserver/distrib/command", payload, headers);
     } catch (e) {
-      // A brand-new session often draws a transient 5xx; retry once.
+
       if (retry && e instanceof WazeError && /HTTP 50|HTTP 429/.test(e.message)) {
         await sleep(1200);
         return this.command(payload, false);
@@ -596,11 +559,9 @@ class WazeClient {
   }
 }
 
-/* ------------------------------------------------- anonymous credentials --- */
-
-const CREDS_KEY = "https://sentinel-map.internal/waze-account-v2";
+const CREDS_KEY = "https://map.internal/account-v2";
 const CREDS_TTL_S = 30 * 24 * 3600;
-let memCreds = null; // per-isolate fast path; the Cache API is the durable copy
+let memCreds = null;
 
 async function loadCreds(env) {
   if (env && env.WAZE_USER && env.WAZE_PASS) {
@@ -618,7 +579,7 @@ async function loadCreds(env) {
         }
       }
     }
-  } catch (e) { /* fall through to registration */ }
+  } catch (e) {  }
   return null;
 }
 
@@ -637,7 +598,7 @@ async function saveCreds(creds, env) {
         }),
       );
     }
-  } catch (e) { /* in-memory only for this isolate */ }
+  } catch (e) {  }
 }
 
 async function forgetCreds(env) {
@@ -645,13 +606,11 @@ async function forgetCreds(env) {
   memCreds = null;
   try {
     if (typeof caches !== "undefined" && caches.default) await caches.default.delete(new Request(CREDS_KEY));
-  } catch (e) { /* ignore */ }
+  } catch (e) {  }
 }
 
-/* ------------------------------------------------------------- fetching --- */
-
-const HISTORY_MS = 90000; // Waze RT sessions idle out after ~100 s
-let session = null; // { client, lastUsed, busy }
+const HISTORY_MS = 90000;
+let session = null;
 
 function acquireClient() {
   const now = Date.now();
@@ -664,7 +623,7 @@ function acquireClient() {
     const isNew = !session.client.sessionId;
     return { client: session.client, pooled: true, isNew };
   }
-  // Another request is using the warm session; use a one-off client.
+
   return { client: new WazeClient(null), pooled: false, isNew: true };
 }
 
@@ -692,7 +651,7 @@ async function loginOrRegister(client, lat, lon, env) {
   } catch (e) {
     if (!(e instanceof AccountRejected || e instanceof SessionExpired) || fixed) throw e;
   }
-  // Cached anonymous account was rejected: register a fresh one once.
+
   await forgetCreds(env);
   client.credentials = null;
   client.sessionId = 0;
@@ -799,12 +758,12 @@ async function fetchWaze(lat, lon, src, env) {
     for (const raw of found.values()) {
       const a = toApiAlert(raw, src);
       if (!(a.kind === "police" || a.kind === "traffic" || a.kind === "camera")) continue;
-      // Keep ONLY alerts inside 5 straight-line miles of the requested point.
+
       if (haversineMi(lat, lon, a.lat, a.lon) > RADIUS_MI + 0.01) continue;
-      // Drop stale reports the viewport may still carry.
+
       const maxAge = MAX_AGE_MS[a.kind] || MAX_AGE_MS.traffic;
       if (now - (a.t || now) > maxAge) continue;
-      // Waze often carries the same pothole / hazard twice a few metres apart.
+
       if (a.kind === "traffic") {
         const spot = [a.cls, a.sub, a.lat.toFixed(4), a.lon.toFixed(4)].join("|");
         if (seenSpots.has(spot)) continue;
@@ -829,21 +788,6 @@ async function fetchWaze(lat, lon, src, env) {
     releaseClient(lease, ok);
   }
 }
-
-/* ------------------------------------------- unofficial Google Maps source ---
-
-   Google publishes no free public traffic-incident API, so this reads what the
-   Google Maps website itself renders for its "Live traffic" layer: raster PNG
-   map tiles with traffic speed colours baked into the roads and incident
-   markers (such as the red no-entry closure icon) drawn inside the tiles.
-   Tiles covering the 5-mile circle are fetched on demand, decoded, and turned
-   into short road segments the page colors directly on the map (no pins or
-   pills): red = heavy, orange = moderate/slow. Incident icons are masked out so
-   they do not look like red road.
-
-   Traffic only: the Google Maps website exposes no police reports, street
-   names, report times or vote counts here. This connector is unofficial, can
-   break whenever Google changes its tiles, and may be rate-limited. */
 
 const GMAPS_TILE_URL =
   "https://www.google.com/maps/vt/pb=!1m4!1m3!1i{z}!2i{x}!3i{y}!2m3!1e0!2sm!3i807574334!" +
@@ -904,7 +848,6 @@ function inflateZlib(bytes) {
   return new Response(stream).arrayBuffer().then((ab) => new Uint8Array(ab));
 }
 
-// 8-bit PNG reader for Google's tiles (palette, RGB or RGBA, non-interlaced).
 async function decodeTrafficTilePng(buf) {
   if (buf.length < 33 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
     throw new Error("not a PNG tile");
@@ -977,7 +920,6 @@ async function decodeTrafficTilePng(buf) {
   return { w, h, data };
 }
 
-// 0 = not traffic, 1 = green (flowing), 2 = amber (moderate), 3 = red, 4 = dark red.
 function trafficColorClass(r, g, b) {
   if (r >= 180 && g <= 95 && b <= 95) return (r <= 215 && g <= 60) ? 4 : 3;
   if (r >= 215 && g >= 140 && g <= 222 && b <= 110) return 2;
@@ -998,7 +940,6 @@ function analyzeGoogleTile(img, tile, z, out) {
     if (r >= 225 && g >= 225 && b >= 225) white[i] = 1;
   }
 
-  // Incident icons: compact round red blobs with a white symbol/core.
   const iconMask = new Uint8Array(N);
   const seen = new Uint8Array(N);
   const stack = new Int32Array(N);
@@ -1041,9 +982,6 @@ function analyzeGoogleTile(img, tile, z, out) {
     }
   }
 
-  // Colored road pixels: per 10 px cell (~0.21 mi at z12) and per class
-  // (heavy = red, moderate = amber) fit a line through the pixels so each
-  // segment follows the road direction instead of forming a square blob.
   const CELL = 10;
   const PAD = 2.8;
   for (let cy = 0; cy < H; cy += CELL) {
@@ -1071,8 +1009,7 @@ function analyzeGoogleTile(img, tile, z, out) {
         }
         const diff = (sxx - syy) / 2, disc = Math.sqrt(diff * diff + sxy * sxy);
         const l1 = (sxx + syy) / 2 + disc, l2 = Math.max(0, (sxx + syy) / 2 - disc);
-        // Reject round blobs (not road-like): icons, shields, labels, and cells
-        // where two crossing roads would otherwise average into a diagonal.
+
         if (l1 < 2.5 || l2 > l1 * 0.24) continue;
         const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
         const ux = Math.cos(ang), uy = Math.sin(ang);
@@ -1112,12 +1049,12 @@ async function fetchGoogleTile(tile) {
   let cache = null;
   try {
     if (typeof caches !== "undefined" && caches.default) cache = caches.default;
-  } catch (e) { /* no cache */ }
+  } catch (e) {  }
   if (cache) {
     try {
       const hit = await cache.match(url);
       if (hit) return new Uint8Array(await hit.arrayBuffer());
-    } catch (e) { /* fall through to network */ }
+    } catch (e) {  }
   }
   const res = await fetch(url, { headers: GMAPS_HEADERS, signal: timeoutSignal(15000) });
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -1129,7 +1066,7 @@ async function fetchGoogleTile(tile) {
       await cache.put(url, new Response(buf.slice(0), {
         headers: { "content-type": "image/png", "cache-control": "public, max-age=60" },
       }));
-    } catch (e) { /* caching is best-effort */ }
+    } catch (e) {  }
   }
   return new Uint8Array(buf);
 }
@@ -1137,7 +1074,7 @@ async function fetchGoogleTile(tile) {
 async function fetchGoogleTraffic(lat, lon) {
   const z = GMAPS_ZOOM;
   const tiles = googleTrafficTiles(lat, lon, z);
-  if (!tiles.length) throw new WazeError("google traffic: no tiles cover this position");
+  if (!tiles.length) throw new WazeError("no tiles");
   const raw = { segments: [] };
   const failures = [];
   const results = await Promise.all(tiles.map(async (tile) => {
@@ -1156,10 +1093,8 @@ async function fetchGoogleTraffic(lat, lon) {
     okTiles++;
     analyzeGoogleTile(r.img, r.tile, z, raw);
   }
-  if (!okTiles) throw new WazeError("google traffic tiles failed (" + (failures[0] || "no response") + ")");
+  if (!okTiles) throw new WazeError("tiles failed (" + (failures[0] || "no response") + ")");
 
-  // Road segments inside the radius, heavy (red) first. One segment per
-  // class per 16 px cell; the page draws them as colored road highlights.
   const kept = raw.segments
     .filter((s) => haversineMi(lat, lon, s.lat, s.lon) <= RADIUS_MI + 0.25)
     .sort((a, b) => (b.k === "h") - (a.k === "h") || b.n - a.n);
@@ -1180,21 +1115,6 @@ async function fetchGoogleTraffic(lat, lon) {
   if (failures.length) out.warnings = failures.slice(0, 3);
   return out;
 }
-
-/* ------------------------------------------------------ apple maps traffic --- */
-
-/* The Apple Maps web app (maps.apple.com) has no area-wide traffic tile or
-   incident layer we can request. Its driving-directions service, however,
-   returns live Apple traffic: each route leg carries trafficColor (0 stopped,
-   1 slow, 2 medium, 3/4 fast), trafficColorOffset (metres along the leg) and
-   decodedPathLeg (lat/lng + offsetCm). The web app needs no account: a POST to
-   /data/direction with a driving request and analyticMetadata returns the
-   routes as JSON. We sample 12 short radial routes around the spot (each
-   yields up to 3 alternatives) and turn every non-fast (0/1/2) stretch inside
-   the 5 miles into red/orange road segments, the same shape gmaps returns.
-
-   This is live traffic flow only: Apple's website exposes no police reports
-   or area incident feed, and the connector is unofficial, so it can break. */
 
 const APPLE_DIRECTIONS_URL = "https://maps.apple.com/data/direction?lang=en-US";
 const APPLE_HEADERS = {
@@ -1247,14 +1167,14 @@ async function fetchAppleDirection(lat, lon, dest) {
         throw new Error("HTTP " + res.status + (text.length ? " (" + text.slice(0, 40).replace(/\s+/g, " ") + ")" : ""));
       }
       const data = JSON.parse(text);
-      if (!data || !Array.isArray(data.waypointRoute)) throw new Error("no routes in Apple response");
+      if (!data || !Array.isArray(data.waypointRoute)) throw new Error("bad response");
       return data;
     } catch (e) {
       lastErr = e;
       if (attempt === 0) await sleep(250);
     }
   }
-  throw lastErr || new Error("Apple directions request failed");
+  throw lastErr || new Error("request failed");
 }
 
 async function fetchAppleTraffic(lat, lon) {
@@ -1288,7 +1208,7 @@ async function fetchAppleTraffic(lat, lon) {
         if (!path.length || !colors.length) continue;
         for (let i = 0; i < colors.length; i++) {
           const c = Number(colors[i]);
-          if (!(c <= 2)) continue; // 3/4 = fast/normal traffic, leave the road uncoloured
+          if (!(c <= 2)) continue;
           const startM = Number(offsets[i]) || 0;
           const endM = i + 1 < offsets.length ? Number(offsets[i + 1]) : (Number(leg.distance) || Infinity);
           const pts = [];
@@ -1321,11 +1241,9 @@ async function fetchAppleTraffic(lat, lon) {
     }
   }
   if (!okCount) {
-    throw new WazeError("apple maps directions failed (" + (warnings[0] || "no response") + ")");
+    throw new WazeError("directions failed (" + (warnings[0] || "no response") + ")");
   }
 
-  // Heavy (red) first, then longer stretches. One flat list of two-point
-  // segments, exactly like gmaps, so the page paints them as road highlights.
   const kept = [...raw.values()].sort((a, b) => (b.k === "h") - (a.k === "h") || b.n - a.n);
   const trimmed = kept.slice(0, APPLE_MAX_SEGMENTS);
   const traffic = trimmed.map((s, i) => ({ id: "ap-" + i, k: s.k, a: s.a, b: s.b }));
@@ -1337,29 +1255,13 @@ async function fetchAppleTraffic(lat, lon) {
     queries: okCount,
     routes: routeCount,
     total: kept.length,
-    mode: "apple-traffic-routes",
+    mode: "routes",
     center: { lat: appleRound(lat), lon: appleRound(lon) },
   };
   if (traffic.length < kept.length) out.dropped = kept.length - traffic.length;
   if (warnings.length) out.warnings = warnings.slice(0, 3);
   return out;
 }
-
-/* --------------------------------------------------- LEO flights (SpectreNav) --- */
-
-/* spectrenav.com/leoflights (SpectreNav) publishes a public flight feed used by
-   its own map page. Two JSON endpoints, no account or key:
-     GET /api/flight/active
-         Every tracked aircraft with lat/lon, lastSeen, operator, tail number
-         and a model.probs object: { speed_enforcement, road_proximity,
-         incident_response } (0..1 probabilities).
-     GET /api/flight/speed-enforcement-alerts?type=all
-         The site's own flagged patterns, used here only to enrich a flight
-         with the highway it is orbiting.
-   We fetch the active feed on demand, keep airborne aircraft within 10 miles
-   of the visitor whose speed_enforcement >= 0.50 OR road_proximity >= 0.85,
-   and return pill-ready alerts (one per aircraft, hex as id). Unofficial
-   scraping of a third-party page's feed: may break or be rate-limited. */
 
 const LEOFLIGHTS_ACTIVE_URL = "https://spectrenav.com/api/flight/active";
 const LEOFLIGHTS_ALERTS_URL = "https://spectrenav.com/api/flight/speed-enforcement-alerts?type=all";
@@ -1403,7 +1305,7 @@ async function fetchFlightAlerts(lat, lon) {
     const why = activeRes.status === "rejected"
       ? String((activeRes.reason && activeRes.reason.message) || activeRes.reason)
       : "unexpected response";
-    throw new WazeError("SpectreNav flight feed failed (" + why + ")");
+    throw new WazeError("feed failed (" + why + ")");
   }
   const active = activeRes.value;
   const highways = new Map();
@@ -1480,7 +1382,7 @@ async function fetchFlightAlerts(lat, lon) {
       src: "leoflights",
     });
   }
-  // Highest speed-enforcement confidence first, then nearest.
+
   flights.sort((a, b) => b.speedEnforcement - a.speedEnforcement || a.distMi - b.distMi);
   const trimmed = flights.slice(0, FLIGHT_MAX_ALERTS);
   const out = {
@@ -1498,8 +1400,6 @@ async function fetchFlightAlerts(lat, lon) {
   if (alertsRes.status !== "fulfilled") out.warnings = ["speed-enforcement alerts feed unavailable; highway names omitted"];
   return out;
 }
-
-/* --------------------------------------------------------------- routes --- */
 
 async function handleApi(request, env) {
   const url = new URL(request.url);
@@ -1525,7 +1425,7 @@ async function handleApi(request, env) {
   }
 
   if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps" && src !== "leoflights") {
-    return json({ ok: false, error: "bad_source", detail: "src must be wzsabre, trafficjson, gmaps, applemaps or leoflights" }, 400);
+    return json({ ok: false, error: "bad_source" }, 400);
   }
   const hasPos = url.searchParams.get("lat") !== null || request.method === "POST";
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (hasPos && lat === 0 && lon === 0)) {
@@ -1566,22 +1466,14 @@ export default {
       return new Response(null, { status: 204, headers: CORS });
     }
     if (url.pathname === "/health" && request.method === "GET") {
-      return json({ ok: true, service: "sentinel-map", radiusMi: RADIUS_MI, time: Date.now() });
+      return json({ ok: true, time: Date.now() });
     }
     if (request.method === "POST") return handleApi(request, env);
     if (request.method === "GET") {
       if (url.searchParams.has("lat") && url.searchParams.has("lon")) {
         return handleApi(request, env);
       }
-      return json({
-        ok: true,
-        service: "sentinel-map",
-        what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson' | 'gmaps' | 'applemaps' | 'leoflights'} for live alerts within 5 miles (leoflights: 10 miles)",
-        radiusMi: RADIUS_MI,
-        googleTraffic: "gmaps is the built-in unofficial Google Maps traffic-tile reader (traffic-only red/orange road segments)",
-        appleTraffic: "applemaps is the built-in unofficial Apple Maps directions traffic reader (traffic-only red/orange road segments on sampled radial routes)",
-        leoFlights: "leoflights reads the public SpectreNav /leoflights feed and returns flagged aircraft within 10 miles (speed_enforcement >= 50% or road_proximity >= 85%)",
-      });
+      return json({ ok: true });
     }
     return json({ ok: false, error: "method_not_allowed" }, 405);
   },

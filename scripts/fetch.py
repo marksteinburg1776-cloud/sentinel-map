@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""Build the static camera layer for Sentinel Map.
-
-Police and traffic alerts are no longer fetched on a schedule. They are fetched
-on demand from the Cloudflare Worker (worker/worker.js) within 5 miles of each
-open map, every 30 seconds. This script only builds the free, weekly ExCam
-camera database (https://wzsabre.rocks/cameras), US subset, for the camera
-toggle on the map.
-
-The workflow restores data/cameras-us.json from the Actions cache when it is
-younger than a week; otherwise this script downloads and converts it again.
-"""
 
 from __future__ import annotations
 
@@ -49,7 +38,6 @@ def write_json(path, obj, **kwargs):
 
 
 def fetch_cameras(force=False):
-    """ExCam camera database from wzsabre.rocks, US subset, cached for a week."""
     if not force and os.path.exists(CAMS_FILE) and \
             (time.time() - os.path.getmtime(CAMS_FILE)) < CAMERA_MAX_AGE_S:
         log("camera cache is fresh; keeping data/cameras-us.json")

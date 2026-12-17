@@ -39,7 +39,6 @@ button { font-family: inherit; }
   background: #0a1017;
 }
 
-/* Leaflet tweaks */
 .leaflet-container { background: #0a1017; font: inherit; }
 .leaflet-control-attribution {
   background: rgba(7, 11, 16, 0.7) !important;
@@ -51,7 +50,6 @@ button { font-family: inherit; }
 .leaflet-control-attribution a { color: #9db6d2 !important; }
 .leaflet-control-zoom { display: none; }
 
-/* ---------------------------------------------------------------- top bar */
 .topbar {
   position: fixed;
   top: 0;
@@ -126,7 +124,6 @@ button { font-family: inherit; }
 .icon-btn:active { transform: scale(0.95); }
 .icon-btn:hover { border-color: rgba(148, 180, 214, 0.4); }
 
-/* --------------------------------------------------------------- zoom */
 .zoom-stack {
   position: fixed;
   right: 16px;
@@ -149,7 +146,6 @@ button { font-family: inherit; }
 }
 .zoom-stack button:active { transform: scale(0.94); }
 
-/* --------------------------------------------------------------- pills */
 .pill-tray {
   position: fixed;
   z-index: 850;
@@ -247,7 +243,6 @@ button { font-family: inherit; }
 
 .pill-stale .age::after { content: " · stale"; color: var(--traffic); }
 
-/* --------------------------------------------------------------- location */
 .loc-card {
   position: fixed;
   left: 16px;
@@ -294,7 +289,6 @@ button { font-family: inherit; }
 .ghost-btn:active { transform: scale(0.98); }
 .ghost-btn.on { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.45); color: #bfe8ff; }
 
-/* --------------------------------------------------------------- coverage banner */
 .coverage-banner {
   position: fixed;
   left: 50%;
@@ -324,7 +318,6 @@ button { font-family: inherit; }
 .coverage-banner[hidden] { display: none; }
 body.has-banner .source-status { bottom: 84px; }
 
-/* ---------------------------------------------------- source status pills */
 .source-status {
   position: fixed;
   right: 16px;
@@ -363,7 +356,6 @@ body.has-banner .source-status { bottom: 84px; }
 .src-chip.off i { background: var(--red); box-shadow: 0 0 0 4px rgba(240, 82, 82, 0.14); }
 .src-chip b { color: var(--text); font-weight: 700; font-size: 12px; }
 
-/* --------------------------------------------------------------- sheet */
 .sheet-backdrop {
   position: fixed; inset: 0;
   z-index: 950;
@@ -490,7 +482,6 @@ body.has-banner .source-status { bottom: 84px; }
   font-weight: 650;
 }
 
-/* --------------------------------------------------------------- toast */
 .toast {
   position: fixed;
   left: 50%;
@@ -508,7 +499,6 @@ body.has-banner .source-status { bottom: 84px; }
 }
 .toast[hidden] { display: none; }
 
-/* --------------------------------------------------------------- markers */
 .pin {
   display: grid;
   place-items: center;
@@ -566,7 +556,6 @@ body.has-banner .source-status { bottom: 84px; }
   border-bottom: 11px solid #38bdf8;
 }
 
-/* --------------------------------------------------------------- responsive */
 @media (max-width: 1100px) {
   .counts { display: none; }
   .pill-tray { width: 340px; }

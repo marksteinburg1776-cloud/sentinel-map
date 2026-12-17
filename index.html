@@ -5,17 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#070b10">
 <meta name="color-scheme" content="dark">
-<meta name="description" content="Live police reports, speed and red-light cameras, and traffic incidents within 5 miles, refreshed every 30 seconds on demand, for the Tesla Model 3 browser.">
-<meta property="og:title" content="Sentinel Map">
-<meta property="og:description" content="Police, cameras and traffic incidents on a car-screen map. Three-mile alert pills with direction arrows.">
-<meta property="og:image" content="assets/preview.png">
-<title>Sentinel Map</title>
+<meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
+<meta name="googlebot" content="noindex, nofollow">
+<title>Map</title>
 <link rel="stylesheet" href="assets/leaflet/leaflet.css">
 <link rel="stylesheet" href="css/app.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%230b1118'/%3E%3Cpath d='M16 5l8 4v7c0 5-3.5 9-8 11-4.5-2-8-6-8-11V9z' fill='%2338bdf8'/%3E%3Ccircle cx='16' cy='15' r='3' fill='%230b1118'/%3E%3C/svg%3E">
 </head>
 <body>
-<div id="map" aria-label="Live traffic and police map"></div>
+<div id="map" aria-label="Map"></div>
 
 <header class="topbar">
   <div class="brand">
@@ -23,7 +21,7 @@
       <svg viewBox="0 0 32 32"><path d="M16 3l10 5v8c0 6-4.4 10.8-10 13-5.6-2.2-10-7-10-13V8z" fill="currentColor"/><circle cx="16" cy="14" r="3.6" fill="#0b1118"/></svg>
     </div>
     <div class="brand-text">
-      <div class="brand-name">Sentinel Map</div>
+      <div class="brand-name">Map</div>
       <div class="brand-sub"><span id="liveDot" class="live-dot"></span><span id="liveText">connecting…</span></div>
     </div>
   </div>
@@ -35,7 +33,7 @@
   </div>
 
   <div class="top-actions">
-    <button id="btnLayers" class="icon-btn" type="button" title="Layers and sources" aria-label="Layers and sources">
+    <button id="btnLayers" class="icon-btn" type="button" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5zm-9 9l9 5 9-5M3 16l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
     </button>
     <button id="btnLocate" class="icon-btn" type="button" title="Use GPS" aria-label="Use GPS">
@@ -57,7 +55,7 @@
 
 <aside id="pillTray" class="pill-tray" aria-live="polite"></aside>
 
-<aside id="sourceStatus" class="source-status" role="status" aria-live="polite" aria-label="Source connection status"></aside>
+<aside id="sourceStatus" class="source-status" role="status" aria-live="polite" aria-label="Status"></aside>
 
 <section id="locCard" class="loc-card">
   <div class="loc-main">
@@ -66,48 +64,42 @@
     </div>
     <div class="loc-text">
       <div id="locTitle">Locating…</div>
-      <div id="locSub" class="muted">Allow location, or tap Set location</div>
+      <div id="locSub" class="muted"></div>
     </div>
   </div>
   <div class="loc-actions">
     <button id="btnSetLoc" class="ghost-btn" type="button">Set location</button>
-    <button id="btnDemo" class="ghost-btn" type="button" title="Simulate a drive to test alerts">Demo drive</button>
+    <button id="btnDemo" class="ghost-btn" type="button" title="Simulate movement">Demo drive</button>
   </div>
 </section>
 
 <div id="coverageBanner" class="coverage-banner" hidden>
   <div id="coverageText"></div>
-  <a id="coverageLink" href="#" target="_blank" rel="noopener">Add this area</a>
+  <a id="coverageLink" href="#" target="_blank" rel="noopener"></a>
 </div>
 
 <div id="toast" class="toast" hidden></div>
 
 <div id="sheetBackdrop" class="sheet-backdrop" hidden></div>
-<section id="sheet" class="sheet" hidden aria-label="Layers and sources">
+<section id="sheet" class="sheet" hidden aria-label="Settings">
   <div class="sheet-head">
     <div>
-      <div class="sheet-title">Layers &amp; sources</div>
-      <div class="sheet-sub">Tap to change what the map shows</div>
+      <div class="sheet-title">Settings</div>
     </div>
     <button id="btnCloseSheet" class="icon-btn" type="button" aria-label="Close">✕</button>
   </div>
 
   <div class="sheet-body">
     <div class="group">
-      <div class="group-title">Police sources <span class="hint">one at a time · police + traffic</span></div>
-      <div class="seg" id="sourceSeg" role="radiogroup" aria-label="Police sources">
-        <button type="button" data-src="trafficjson" role="radio">
-          <b>wzTesla</b><small>Waze · Traffic.json recipe · 1 viewport · police + traffic</small>
-        </button>
-        <button type="button" data-src="wzsabre" role="radio">
-          <b>wzSabre</b><small>Waze · 5 viewports within 5 mi · police + traffic</small>
-        </button>
+      <div class="group-title">Source</div>
+      <div class="seg" id="sourceSeg" role="radiogroup" aria-label="Source">
+        <button type="button" data-src="trafficjson" role="radio"><b>wzTesla</b></button>
+        <button type="button" data-src="wzsabre" role="radio"><b>wzSabre</b></button>
       </div>
-      <p class="note" id="sourceNote"></p>
     </div>
 
     <div class="group">
-      <div class="group-title">Show on map</div>
+      <div class="group-title">Show</div>
       <div class="toggles">
         <label class="toggle"><input type="checkbox" id="tgPolice" checked><span class="dot police"></span>Police</label>
         <label class="toggle"><input type="checkbox" id="tgTraffic" checked><span class="dot traffic"></span>Traffic</label>
@@ -117,49 +109,13 @@
     </div>
 
     <div class="group">
-      <div class="group-title">Alert radius</div>
+      <div class="group-title">Radius</div>
       <div class="seg small" id="radiusSeg">
         <button type="button" data-mi="3">3 mi</button>
         <button type="button" data-mi="5">5 mi</button>
       </div>
-      <label class="toggle sound"><input type="checkbox" id="tgSound" checked><span class="dot sound"></span>Chime for police &amp; aircraft alerts</label>
-      <label class="toggle sound"><input type="checkbox" id="tgVoice"><span class="dot voice"></span>Speak police &amp; aircraft alerts</label>
-    </div>
-
-    <div class="group">
-      <div class="group-title">Sources</div>
-      <ul class="sources">
-        <li><b>wzTesla</b><span>Waze realtime app protocol (RT), anonymous session, using the Traffic.json recipe: one wide MapDisplayed viewport around your position, fetched on demand.</span><em class="ok">live</em></li>
-        <li><b>wzSabre</b><span>Waze RT via the wzSabre / highway-radar-sabre-plus recipe: five shrinking viewports inside the same 5 miles, merged deltas.</span><em class="ok">live</em></li>
-        <li><b>ExCam cameras</b><span>wzSabre's free world camera database, US subset (~12k speed and red-light cameras).</span><em class="ok">live</em></li>
-        <li><b>gMaps traffic colors</b><span>Built-in and always on — not a source button and not a toggle. On every refresh the worker downloads the Google Maps website's live traffic tiles for your 5 miles, decodes the PNGs and colors the roads straight on the map: red for heavy traffic, orange for slow/moderate stretches. No pins or pills. Traffic only (no police, speed traps, street names, times or votes); unofficial, may break or be rate-limited.</span><em class="ok">built-in</em></li>
-        <li><b>Apple Maps traffic colors</b><span>Built-in and always on — not a source button and not a toggle. On every refresh the worker queries the Apple Maps website's driving-directions service for 12 short radial routes around your 5 miles and turns Apple's live traffic colors into road highlights: red for slow/heavy stretches, orange for moderate ones. No pins or pills. Traffic only — Apple's website exposes no police reports or area incident feed; unofficial, may break.</span><em class="ok">built-in</em></li>
-        <li><b>LEO flights</b><span>Built-in and always on — not a source button and not a toggle. Every 60 seconds while the map is open, the worker reads the public flight feed behind spectrenav.com/leoflights and flags airborne aircraft within 10 miles of you whose speed-enforcement confidence is 50% or more, or whose road-proximity confidence is 85% or more. Each flagged aircraft gets a purple pill and map pin and, with voice on, one spoken alert ("Suspicious aircraft above, … miles away, …% confident", using the speed-enforcement value). Unofficial scrape of a third-party feed; may break.</span><em class="ok">built-in</em></li>
-      </ul>
-    </div>
-
-    <div class="group">
-      <div class="group-title">On-demand fetching</div>
-      <p class="note" id="coverageInfo"></p>
-      <p class="note">Only fetched while a map page is open, within 5 miles of the shown position, and refreshed every 30 seconds. One Waze source is active at a time (wzTesla or wzSabre — police + traffic pins), and the built-in gMaps and Apple Maps traffic layers (red/orange roads) are always fetched alongside it. The LEO flight tracker checks a 10-mile radius every 60 seconds while the map is open. Nothing is scheduled or prefetched for cities; no visitor, no requests.</p>
-    </div>
-
-    <div class="group">
-      <div class="group-title">About the data</div>
-      <p class="note">
-        Waze's RT hosts send no CORS headers and its public live-map endpoint returns 403 at Google's edge,
-        so the browser cannot call Waze directly. The page sends only its coordinates and chosen source to the
-        bundled Cloudflare Worker (<code>worker/worker.js</code>), which queries Waze plus the built-in
-        Google traffic tiles and Apple Maps directions traffic on demand for that 5-mile circle and keeps
-        one anonymous Waze session. Police and traffic pins are crowd reports; gMaps and Apple colors are
-        rendered traffic speeds drawn as road highlights — treat them as hints, not guarantees.
-        Flight alerts come from the public SpectreNav /leoflights feed and its published probability
-        scores (speed enforcement, road proximity); they are not a confirmation that an aircraft is
-        enforcing anything. Cameras come from ExCam and are only as accurate as that community database.
-      </p>
-      <p class="note privacy">Privacy: the worker stores no visitor positions. Your position stays in this browser
-        (and is sent to the worker only to answer your own request); the client location sent on to Waze is
-        jittered by up to 500 m. No personal account, no tracking pixels, no analytics.</p>
+      <label class="toggle sound"><input type="checkbox" id="tgSound" checked><span class="dot sound"></span>Chime</label>
+      <label class="toggle sound"><input type="checkbox" id="tgVoice"><span class="dot voice"></span>Voice</label>
     </div>
   </div>
 </section>
