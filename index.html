@@ -122,8 +122,8 @@
         <button type="button" data-mi="3">3 mi</button>
         <button type="button" data-mi="5">5 mi</button>
       </div>
-      <label class="toggle sound"><input type="checkbox" id="tgSound" checked><span class="dot sound"></span>Chime when police enters range</label>
-      <label class="toggle sound"><input type="checkbox" id="tgVoice"><span class="dot voice"></span>Speak police alerts</label>
+      <label class="toggle sound"><input type="checkbox" id="tgSound" checked><span class="dot sound"></span>Chime for police &amp; aircraft alerts</label>
+      <label class="toggle sound"><input type="checkbox" id="tgVoice"><span class="dot voice"></span>Speak police &amp; aircraft alerts</label>
     </div>
 
     <div class="group">
@@ -134,13 +134,14 @@
         <li><b>ExCam cameras</b><span>wzSabre's free world camera database, US subset (~12k speed and red-light cameras).</span><em class="ok">live</em></li>
         <li><b>gMaps traffic colors</b><span>Built-in and always on — not a source button and not a toggle. On every refresh the worker downloads the Google Maps website's live traffic tiles for your 5 miles, decodes the PNGs and colors the roads straight on the map: red for heavy traffic, orange for slow/moderate stretches. No pins or pills. Traffic only (no police, speed traps, street names, times or votes); unofficial, may break or be rate-limited.</span><em class="ok">built-in</em></li>
         <li><b>Apple Maps traffic colors</b><span>Built-in and always on — not a source button and not a toggle. On every refresh the worker queries the Apple Maps website's driving-directions service for 12 short radial routes around your 5 miles and turns Apple's live traffic colors into road highlights: red for slow/heavy stretches, orange for moderate ones. No pins or pills. Traffic only — Apple's website exposes no police reports or area incident feed; unofficial, may break.</span><em class="ok">built-in</em></li>
+        <li><b>LEO flights</b><span>Built-in and always on — not a source button and not a toggle. Every 60 seconds while the map is open, the worker reads the public flight feed behind spectrenav.com/leoflights and flags airborne aircraft within 10 miles of you whose speed-enforcement confidence is 50% or more, or whose road-proximity confidence is 85% or more. Each flagged aircraft gets a purple pill and map pin and, with voice on, one spoken alert ("Suspicious aircraft above, … miles away, …% confident", using the speed-enforcement value). Unofficial scrape of a third-party feed; may break.</span><em class="ok">built-in</em></li>
       </ul>
     </div>
 
     <div class="group">
       <div class="group-title">On-demand fetching</div>
       <p class="note" id="coverageInfo"></p>
-      <p class="note">Only fetched while a map page is open, within 5 miles of the shown position, and refreshed every 30 seconds. One Waze source is active at a time (wzTesla or wzSabre — police + traffic pins), and the built-in gMaps and Apple Maps traffic layers (red/orange roads) are always fetched alongside it. Nothing is scheduled or prefetched for cities; no visitor, no requests.</p>
+      <p class="note">Only fetched while a map page is open, within 5 miles of the shown position, and refreshed every 30 seconds. One Waze source is active at a time (wzTesla or wzSabre — police + traffic pins), and the built-in gMaps and Apple Maps traffic layers (red/orange roads) are always fetched alongside it. The LEO flight tracker checks a 10-mile radius every 60 seconds while the map is open. Nothing is scheduled or prefetched for cities; no visitor, no requests.</p>
     </div>
 
     <div class="group">
@@ -152,7 +153,9 @@
         Google traffic tiles and Apple Maps directions traffic on demand for that 5-mile circle and keeps
         one anonymous Waze session. Police and traffic pins are crowd reports; gMaps and Apple colors are
         rendered traffic speeds drawn as road highlights — treat them as hints, not guarantees.
-        Cameras come from ExCam and are only as accurate as that community database.
+        Flight alerts come from the public SpectreNav /leoflights feed and its published probability
+        scores (speed enforcement, road proximity); they are not a confirmation that an aircraft is
+        enforcing anything. Cameras come from ExCam and are only as accurate as that community database.
       </p>
       <p class="note privacy">Privacy: the worker stores no visitor positions. Your position stays in this browser
         (and is sent to the worker only to answer your own request); the client location sent on to Waze is

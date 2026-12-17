@@ -1,7 +1,9 @@
-/* Sentinel Map — on-demand live map for police, traffic and camera alerts.
-   Every open map asks the Cloudflare Worker (worker/worker.js) for alerts
-   within 5 miles of the shown position, from the one selected Waze source,
-   and repeats every 30 seconds. Nothing is scheduled or prefetched. */
+/* Sentinel Map - on-demand live map for police, traffic, camera and LEO flight
+   alerts. Every open map asks the Cloudflare Worker (worker/worker.js) for
+   alerts within 5 miles of the shown position, from the one selected Waze
+   source, plus the built-in gMaps/Apple traffic layers, and repeats every 30
+   seconds; the LEO flight tracker checks a 10-mile radius every 60 seconds.
+   Nothing is scheduled or prefetched. */
 
 (function () {
   "use strict";
@@ -16,7 +18,9 @@
   const MI = 1609.344;
   const FETCH_RADIUS_MI = 5;
   const POLICE_ALERT_MI = 3;
+  const FLIGHT_ALERT_MI = 10;
   const REFRESH_MS = 30000;
+  const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
   const SOURCES = ["trafficjson", "wzsabre"];
 
@@ -61,6 +65,7 @@
     wzsabre: "wzSabre",
     gmaps: "gMaps",
     applemaps: "Apple",
+    leoflights: "LEO flights",
     excam: "ExCam",
   };
 
@@ -79,6 +84,8 @@
     // Built-in traffic layers (always on, never selectable sources).
     gmaps: { data: null, at: 0, error: null, fetching: false, center: null },
     apple: { data: null, at: 0, error: null, fetching: false, center: null },
+    // On-demand LEO flight tracker (10-mile radius, refreshed every 60 s).
+    flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0 },
     cams: null,
     camsAt: 0,
     camsError: false,
@@ -106,9 +113,12 @@
   let gmapsRequest = 0;
   let appleController = null;
   let appleRequest = 0;
+  let flightsController = null;
+  let flightsRequest = 0;
   let pillEls = new Map();
   let lastPills = new Set();
   let alertedPolice = new Set();
+  let alertedFlights = new Set();
   let audioCtx = null;
   let activeController = null;
   let activeRequest = 0;
@@ -147,6 +157,10 @@
   }
 
   const titleFor = (a) => {
+    if (a.kind === "flight") {
+      const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
+      return "Suspicious aircraft" + (name ? " · " + name : "");
+    }
     if (a.kind === "police") return TYPE_LABEL[a.sub] || "Police reported";
     if (a.kind === "camera") return "Mobile camera";
     return TYPE_LABEL[a.sub] || (a.cls === "ROAD_CLOSED" ? "Road closed" : "Traffic incident");
@@ -428,6 +442,8 @@
     // independent of which Waze source is selected (and even if that fails).
     loadGmaps(center);
     loadApple(center);
+    // LEO flights self-throttle to once every 60 s on this on-demand cycle.
+    loadFlights(center);
     if (S.fetching) return;
 
     const reqId = ++activeRequest;
@@ -604,6 +620,77 @@
     }
   }
 
+  // LEO flight tracker: spectrenav.com/leoflights via the worker. Polls at
+  // most once every 60 s while the page is open, for a 10-mile radius around
+  // the visitor (independent of the 3/5-mile police pill radius). Aircraft
+  // flagged by the feed (speed enforcement >= 50% or road proximity >= 85%)
+  // come back as pill-ready alerts; failures never touch Waze or the traffic
+  // layers.
+  async function loadFlights(center) {
+    if (!WORKER_URL || !center) { updateSourceStatus(); return; }
+    const f = S.flights;
+    const now = Date.now();
+    if (f.fetching) {
+      const cur = f.center;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      if (moved > 2) {
+        flightsRequest++;
+        if (flightsController) flightsController.abort();
+        flightsController = null;
+        f.fetching = false;
+      } else {
+        return;
+      }
+    }
+    const movedSince = f.center ? hav(f.center.lat, f.center.lon, center.lat, center.lon) / MI : Infinity;
+    if (f.at && !f.error && now - f.at < FLIGHT_REFRESH_MS - 5000 && movedSince < 1) return;
+    if (!f.at && f.lastAttempt && now - f.lastAttempt < 10000) return;
+    const reqId = ++flightsRequest;
+    f.center = center;
+    f.fetching = true;
+    f.lastAttempt = now;
+    updateSourceStatus();
+    const ctrl = new AbortController();
+    flightsController = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const res = await fetch(WORKER_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src: "leoflights" }),
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* not JSON */ }
+      if (reqId !== flightsRequest) return;
+      if (!res.ok || !data || !data.ok || !Array.isArray(data.alerts)) {
+        throw new Error((data && (data.message || data.error)) || ("LEO flights backend returned HTTP " + res.status));
+      }
+      f.data = {
+        alerts: data.alerts,
+        scanned: Number(data.scanned) || 0,
+        flagged: Number(data.flagged) || 0,
+        radiusMi: Number(data.radiusMi) || FLIGHT_ALERT_MI,
+      };
+      f.at = Date.now();
+      f.error = null;
+      f.center = center;
+      rebuildAll();
+    } catch (e) {
+      if (reqId !== flightsRequest) return;
+      f.error = (e && e.message) || "network";
+      updateSourceStatus();
+    } finally {
+      clearTimeout(timeout);
+      if (reqId === flightsRequest) {
+        f.fetching = false;
+        flightsController = null;
+        updateSourceStatus();
+      }
+    }
+  }
+
   // Paint the built-in traffic road segments (gMaps + Apple): heavy = red,
   // moderate/slow = orange. These are road highlights, never pins or pills.
   function refreshTraffic() {
@@ -675,7 +762,8 @@
   }
 
   // Corner connection pills: the selected Waze source (police + traffic), the
-  // built-in gMaps and Apple traffic layers (always on), and ExCam when shown.
+  // built-in gMaps and Apple traffic layers, the LEO flight tracker (all always
+  // on), and ExCam when shown.
   function sourceChip(lvl, name, desc, kind) {
     return '<span class="src-chip ' + lvl + '" data-source="' + esc(kind) + '" title="' +
       esc(name + " · " + desc) + '"><i></i><b>' + esc(name) + "</b><span>" + esc(desc) + "</span></span>";
@@ -725,6 +813,28 @@
     return sourceChip(lvl, "Apple", desc, "apple");
   }
 
+  function flightsChip() {
+    const f = S.flights;
+    let lvl = "warn";
+    let desc = "waiting";
+    if (!WORKER_URL) {
+      lvl = "off"; desc = "not configured";
+    } else if (!S.pos) {
+      lvl = "warn"; desc = "waiting for location";
+    } else if (f.fetching) {
+      lvl = f.data ? "ok" : "warn";
+      desc = f.data ? "refreshing…" : "connecting…";
+    } else if (f.error) {
+      lvl = f.data && f.at ? "warn" : "off";
+      desc = f.data && f.at ? "error · retrying" : "unavailable";
+    } else if (f.data && f.at) {
+      const age = Math.max(0, Date.now() - f.at);
+      lvl = age < 150000 ? "ok" : "warn";
+      desc = "live · " + ageShort(age);
+    }
+    return sourceChip(lvl, "LEO flights", desc, "flights");
+  }
+
   function updateSourceStatus() {
     const box = $("sourceStatus");
     if (!box) return;
@@ -751,6 +861,7 @@
     let html = sourceChip(lvl, srcName, desc, "alerts");
     html += gmapsChip();
     html += appleChip();
+    html += flightsChip();
     if (S.layers.speed || S.layers.red) {
       if (S.cams && S.cams.cams) {
         html += sourceChip("ok", "ExCam", S.cams.cams.length.toLocaleString("en-US") + " cams", "cameras");
@@ -823,6 +934,13 @@
     return Array.from(seen.values());
   }
 
+  // Flagged LEO aircraft from the on-demand SpectreNav flight feed (always on,
+  // independent of the selected Waze source and Waze layer toggles).
+  function flightItems() {
+    const f = S.flights;
+    return f && f.data && Array.isArray(f.data.alerts) ? f.data.alerts : [];
+  }
+
   function itemSource(a) {
     return SRC_LABEL[a.src] || SRC_LABEL[S.source] || "Waze";
   }
@@ -839,10 +957,11 @@
     police: '<svg viewBox="0 0 24 24"><path d="M12 2l8 3.6v6.6c0 4.9-3.3 8.4-8 9.8-4.7-1.4-8-4.9-8-9.8V5.6z" fill="currentColor"/><circle cx="12" cy="11.4" r="2.6" fill="rgba(0,0,0,.45)"/></svg>',
     traffic: '<svg viewBox="0 0 24 24"><path d="M12 3l10 18H2z" fill="currentColor"/><path d="M12 9v5" stroke="#161008" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="#161008"/></svg>',
     camera: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="12" height="10" rx="2" fill="currentColor"/><path d="M15 10l6-3v10l-6-3z" fill="currentColor"/></svg>',
+    flight: '<svg viewBox="0 0 24 24"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z" fill="currentColor"/></svg>',
   };
 
   function pinFor(a) {
-    let cls = a.kind === "police" ? "police" : a.kind === "traffic" ? "traffic" : "cam";
+    let cls = a.kind === "flight" ? "flight" : a.kind === "police" ? "police" : a.kind === "traffic" ? "traffic" : "cam";
     if (a.sub === "POLICE_HIDING") cls += " hiding";
     if (a.sub === "POLICE_WITH_MOBILE_CAMERA") cls += " mobile";
     if (a.sub === "ACCIDENT_MAJOR" || a.sub === "ROAD_CLOSED_EVENT") cls += " major";
@@ -857,6 +976,7 @@
 
   function alertItems() {
     const list = [];
+    list.push(...flightItems());
     if (S.layers.police) list.push(...policeItems());
     if (S.layers.traffic) list.push(...trafficItems());
     list.push(...wazeCameraItems());
@@ -875,7 +995,7 @@
 
     const bounds = map.getBounds().pad(0.2);
     const center = map.getCenter();
-    const prio = (a) => (a.kind === "police" ? 0 : a.kind === "traffic" ? 1 : 2);
+    const prio = (a) => (a.kind === "flight" ? 0 : a.kind === "police" ? 1 : a.kind === "traffic" ? 2 : 3);
     const cands = alertItems().filter((a) => bounds.contains([a.lat, a.lon]));
     cands.sort((a, b) => {
       const pa = prio(a), pb = prio(b);
@@ -897,7 +1017,7 @@
   function runCollision() {
     if (!map || !alertMarkers.length) return;
     const bounds = map.getBounds().pad(0.05);
-    const priority = (a) => (a.kind === "police" ? 0 : a.kind === "traffic" ? 1 : 2);
+    const priority = (a) => (a.kind === "flight" ? 0 : a.kind === "police" ? 1 : a.kind === "traffic" ? 2 : 3);
     const visible = alertMarkers
       .filter((m) => bounds.contains(m.getLatLng()))
       .sort((a, b) => priority(a._item) - priority(b._item));
@@ -920,10 +1040,25 @@
 
   function showItem(a) {
     const dist = S.pos ? hav(S.pos.lat, S.pos.lon, a.lat, a.lon) : null;
-    const html = '<div class="popup"><b>' + esc(titleFor(a)) + "</b><br>" +
-      esc(itemSource(a)) + (dist != null ? " · " + (dist / 1.609344).toFixed(1) + " mi" : "") +
-      (a.street ? "<br>" + esc(a.street + (a.city ? ", " + a.city : "")) : "") +
-      "<br><small>" + ageText(a.t) + (a.thumbs ? " · 👍 " + a.thumbs : "") + "</small></div>";
+    let html;
+    if (a.kind === "flight") {
+      const extra = [];
+      if (a.operator) extra.push(esc(a.operator));
+      if (a.highway) extra.push("near " + esc(a.highway));
+      if (a.aircraftClass) extra.push(esc(String(a.aircraftClass).replace(/_/g, " ")));
+      if (a.altitudeFt) extra.push(Math.round(a.altitudeFt).toLocaleString("en-US") + " ft");
+      html = '<div class="popup"><b>' + esc(titleFor(a)) + "</b><br>" +
+        esc(itemSource(a)) + (dist != null ? " · " + (dist / 1.609344).toFixed(1) + " mi" : "") +
+        "<br>Speed enforcement " + Math.round(Number(a.speedEnforcement) || 0) + "% · Road proximity " +
+        Math.round(Number(a.roadProximity) || 0) + "%" +
+        (extra.length ? "<br>" + extra.join(" · ") : "") +
+        "<br><small>seen " + ageText(a.t) + "</small></div>";
+    } else {
+      html = '<div class="popup"><b>' + esc(titleFor(a)) + "</b><br>" +
+        esc(itemSource(a)) + (dist != null ? " · " + (dist / 1.609344).toFixed(1) + " mi" : "") +
+        (a.street ? "<br>" + esc(a.street + (a.city ? ", " + a.city : "")) : "") +
+        "<br><small>" + ageText(a.t) + (a.thumbs ? " · 👍 " + a.thumbs : "") + "</small></div>";
+    }
     L.popup({ closeButton: true, autoPan: true })
       .setLatLng([a.lat, a.lon])
       .setContent(html)
@@ -1017,11 +1152,6 @@
 
   /* --------------------------------------------------------------- pills */
 
-  function inRadius(a) {
-    if (!S.pos) return false;
-    return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= S.radiusMi * 1.609344;
-  }
-
   function pillKey(a) {
     return a.src + ":" + a.id;
   }
@@ -1050,23 +1180,34 @@
     if (!tray) return;
     const nowIn = new Set();
     const items = [];
+    items.push(...flightItems());
     if (S.layers.police) items.push(...policeItems());
     if (S.layers.traffic) items.push(...trafficItems());
 
+    // Flights alert out to 10 miles regardless of the 3/5-mile pill radius.
+    const inAlertRange = (a) => {
+      if (!S.pos) return false;
+      const limitMi = a.kind === "flight" ? FLIGHT_ALERT_MI + 0.1 : S.radiusMi;
+      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= limitMi * 1.609344;
+    };
+
     const nearby = items
-      .filter(inRadius)
+      .filter(inAlertRange)
       .sort((a, b) => {
-        const pa = a.kind === "police" ? 0 : 1;
-        const pb = b.kind === "police" ? 0 : 1;
+        const rank = (x) => (x.kind === "flight" ? 0 : x.kind === "police" ? 1 : 2);
+        const pa = rank(a);
+        const pb = rank(b);
         if (pa !== pb) return pa - pb;
         return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) - hav(S.pos.lat, S.pos.lon, b.lat, b.lon);
       });
 
     const shown = [];
+    let flightCount = 0;
     let policeCount = 0;
     let trafficCount = 0;
     for (const a of nearby) {
-      if (a.kind === "police" && policeCount < 8) { shown.push(a); policeCount++; }
+      if (a.kind === "flight" && flightCount < 4) { shown.push(a); flightCount++; }
+      else if (a.kind === "police" && policeCount < 8) { shown.push(a); policeCount++; }
       else if (a.kind === "traffic" && trafficCount < 5) { shown.push(a); trafficCount++; }
     }
 
@@ -1086,12 +1227,21 @@
       el.querySelector(".pill-arrow svg").style.transform = "rotate(" + Math.round(bearing) + "deg)";
       el.querySelector(".badge").textContent = itemSource(a);
       el.querySelector(".age").textContent = ageText(a.t);
-      el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
-        (a.sub && a.kind === "traffic" && TYPE_LABEL[a.sub] && a.cls !== "JAM" ? "" : "");
-      const meta = el.querySelector(".thumbs");
-      meta.textContent = a.thumbs ? "👍 " + a.thumbs : "No votes yet";
-      const street = el.querySelector(".street");
-      street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
+      if (a.kind === "flight") {
+        const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
+        el.querySelector(".pill-title").innerHTML = "Suspicious aircraft" +
+          (name ? ' <span class="sub">' + esc(name) + "</span>" : "");
+        el.querySelector(".thumbs").textContent = "Speed " + Math.round(Number(a.speedEnforcement) || 0) + "%";
+        el.querySelector(".street").textContent = "· Road " + Math.round(Number(a.roadProximity) || 0) + "%" +
+          (a.operator ? " · " + a.operator : "") + (a.highway ? " · " + a.highway : "");
+      } else {
+        el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
+          (a.sub && a.kind === "traffic" && TYPE_LABEL[a.sub] && a.cls !== "JAM" ? "" : "");
+        const meta = el.querySelector(".thumbs");
+        meta.textContent = a.thumbs ? "👍 " + a.thumbs : "No votes yet";
+        const street = el.querySelector(".street");
+        street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
+      }
       el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
       el.classList.toggle("pill-stale", Date.now() - (a.fa || a.t) > 45 * 60000);
     }
@@ -1105,7 +1255,10 @@
         pillEls.delete(key);
       }
     }
-    if (announce) announcePolice(shown);
+    if (announce) {
+      announcePolice(shown);
+      announceFlights(shown);
+    }
     lastPills = nowIn;
   }
 
@@ -1141,6 +1294,40 @@
     if (S.voice && "speechSynthesis" in window) {
       try {
         const text = fresh.map((f) => policeSpeech(f.a, f.dist)).join(" ");
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = 1.02;
+        speechSynthesis.speak(u);
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  // Spoken form for a flagged aircraft, using its speed-enforcement
+  // confidence (never the road-proximity value):
+  // "Suspicious aircraft above, <x> miles away, <x>% confident."
+  function flightSpeech(a, distMi) {
+    const pct = Math.max(0, Math.round(Number(a.speedEnforcement) || 0));
+    return "Suspicious aircraft above, " + distMi.toFixed(1) + " miles away, " + pct + "% confident.";
+  }
+
+  // Notify once per aircraft (hex) while it is flagged within 10 miles.
+  function announceFlights(shown) {
+    if (!S.pos) return;
+    const fresh = [];
+    for (const a of shown) {
+      if (a.kind !== "flight") continue;
+      const key = String(a.hex || a.id || "").toLowerCase();
+      if (!key || alertedFlights.has(key)) continue;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      if (dist > FLIGHT_ALERT_MI + 0.1) continue;
+      alertedFlights.add(key);
+      fresh.push({ a, dist });
+    }
+    if (!fresh.length) return;
+    fresh.sort((x, y) => x.dist - y.dist);
+    if (S.sound) chime();
+    if (S.voice && "speechSynthesis" in window) {
+      try {
+        const text = fresh.map((f) => flightSpeech(f.a, f.dist)).join(" ");
         const u = new SpeechSynthesisUtterance(text);
         u.rate = 1.02;
         speechSynthesis.speak(u);
@@ -1314,7 +1501,7 @@
       info.textContent =
         "Last fetched " + ageShort(Date.now() - S.feedAt) + " for " + S.pos.lat.toFixed(3) + ", " + S.pos.lon.toFixed(3) +
         " (within 5 mi). Next refresh in up to 30 s while this page stays open. Source: " +
-        (SRC_LABEL[S.source] || S.source) + " only, plus the built-in gMaps and Apple traffic layers.";
+        (SRC_LABEL[S.source] || S.source) + " only, plus the built-in gMaps and Apple traffic layers and the 10-mile LEO flight tracker.";
     } else {
       info.textContent = "Requesting alerts within 5 miles of your position from " + (SRC_LABEL[S.source] || S.source) + "…";
     }

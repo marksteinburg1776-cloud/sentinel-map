@@ -12,6 +12,9 @@
      applemaps    built-in Apple Maps traffic reader: samples the Apple Maps website's
                   driving-directions service along 12 radial routes and returns the
                   live traffic-coloured road segments (traffic only, no pins or pills)
+     leoflights   LEO flight tracker: reads the public SpectreNav /leoflights feed
+                  and returns flagged aircraft within 10 miles of the visitor
+                  (speed_enforcement >= 50% or road_proximity >= 85%)
 
    Nothing is scheduled or pre-fetched for cities. No visitor = no requests.
 
@@ -1342,6 +1345,160 @@ async function fetchAppleTraffic(lat, lon) {
   return out;
 }
 
+/* --------------------------------------------------- LEO flights (SpectreNav) --- */
+
+/* spectrenav.com/leoflights (SpectreNav) publishes a public flight feed used by
+   its own map page. Two JSON endpoints, no account or key:
+     GET /api/flight/active
+         Every tracked aircraft with lat/lon, lastSeen, operator, tail number
+         and a model.probs object: { speed_enforcement, road_proximity,
+         incident_response } (0..1 probabilities).
+     GET /api/flight/speed-enforcement-alerts?type=all
+         The site's own flagged patterns, used here only to enrich a flight
+         with the highway it is orbiting.
+   We fetch the active feed on demand, keep airborne aircraft within 10 miles
+   of the visitor whose speed_enforcement >= 0.50 OR road_proximity >= 0.85,
+   and return pill-ready alerts (one per aircraft, hex as id). Unofficial
+   scraping of a third-party page's feed: may break or be rate-limited. */
+
+const LEOFLIGHTS_ACTIVE_URL = "https://spectrenav.com/api/flight/active";
+const LEOFLIGHTS_ALERTS_URL = "https://spectrenav.com/api/flight/speed-enforcement-alerts?type=all";
+const FLIGHT_RADIUS_MI = 10;
+const FLIGHT_MAX_ALERTS = 12;
+const FLIGHT_SPEED_ENFORCEMENT_MIN = 0.5;
+const FLIGHT_ROAD_PROXIMITY_MIN = 0.85;
+const LEOFLIGHTS_HEADERS = {
+  "accept": "application/json, text/plain, */*",
+  "accept-language": "en-US,en;q=0.9",
+  "referer": "https://spectrenav.com/leoflights",
+  "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.7977.167 Safari/537.36",
+};
+
+async function fetchSpectreJson(url, ms) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, { headers: LEOFLIGHTS_HEADERS, signal: timeoutSignal(ms) });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return await res.json();
+    } catch (e) {
+      lastErr = e;
+      if (attempt === 0) await sleep(250);
+    }
+  }
+  throw lastErr || new Error("request failed");
+}
+
+function flightSeenMs(value) {
+  const t = Date.parse(value);
+  return Number.isFinite(t) ? t : Date.now();
+}
+
+async function fetchFlightAlerts(lat, lon) {
+  const [activeRes, alertsRes] = await Promise.allSettled([
+    fetchSpectreJson(LEOFLIGHTS_ACTIVE_URL, 15000),
+    fetchSpectreJson(LEOFLIGHTS_ALERTS_URL, 15000),
+  ]);
+  if (activeRes.status !== "fulfilled" || !Array.isArray(activeRes.value)) {
+    const why = activeRes.status === "rejected"
+      ? String((activeRes.reason && activeRes.reason.message) || activeRes.reason)
+      : "unexpected response";
+    throw new WazeError("SpectreNav flight feed failed (" + why + ")");
+  }
+  const active = activeRes.value;
+  const highways = new Map();
+  if (alertsRes.status === "fulfilled" && Array.isArray(alertsRes.value)) {
+    for (const al of alertsRes.value) {
+      if (!al || !al.hex) continue;
+      const k = String(al.hex).toLowerCase();
+      const prev = highways.get(k);
+      if (!prev || (!prev.active && al.isActive)) {
+        highways.set(k, {
+          active: !!al.isActive,
+          highway: String(al.highwayName || "").trim(),
+          pattern: String(al.patternType || "").trim(),
+        });
+      }
+    }
+  }
+
+  const seen = new Set();
+  const flights = [];
+  let scanned = 0;
+  let airborne = 0;
+  let flagged = 0;
+  for (const f of active) {
+    if (!f) continue;
+    scanned++;
+    if (f.isAirborne === false) continue;
+    airborne++;
+    const flat = Number(f.latitude);
+    const flon = Number(f.longitude);
+    if (!Number.isFinite(flat) || !Number.isFinite(flon) || Math.abs(flat) > 90 || Math.abs(flon) > 180) continue;
+    const dist = haversineMi(lat, lon, flat, flon);
+    if (dist > FLIGHT_RADIUS_MI + 0.05) continue;
+    const probs = (f.model && f.model.probs) || null;
+    if (!probs) continue;
+    const se = Number(probs.speed_enforcement) || 0;
+    const rp = Number(probs.road_proximity) || 0;
+    if (!(se >= FLIGHT_SPEED_ENFORCEMENT_MIN || rp >= FLIGHT_ROAD_PROXIMITY_MIN)) continue;
+    flagged++;
+    const hex = String(f.hex || f.callsign || f.tailNumber || flat.toFixed(4) + "," + flon.toFixed(4)).toLowerCase();
+    if (seen.has(hex)) continue;
+    seen.add(hex);
+    const tail = String(f.tailNumber || "").trim();
+    const callsign = String(f.callsign || "").trim();
+    const operator = String(f.operator || tail || callsign || "Unknown aircraft").trim();
+    const hw = highways.get(hex) || null;
+    const reason = se >= FLIGHT_SPEED_ENFORCEMENT_MIN && rp >= FLIGHT_ROAD_PROXIMITY_MIN
+      ? "speed_enforcement+road_proximity"
+      : se >= FLIGHT_SPEED_ENFORCEMENT_MIN ? "speed_enforcement" : "road_proximity";
+    flights.push({
+      id: hex,
+      kind: "flight",
+      cls: "LEO_AIRCRAFT",
+      sub: reason,
+      lat: Math.round(flat * 1e6) / 1e6,
+      lon: Math.round(flon * 1e6) / 1e6,
+      t: flightSeenMs(f.lastSeen),
+      thumbs: 0,
+      street: hw && hw.highway ? hw.highway : "",
+      city: operator,
+      hex,
+      tail,
+      callsign,
+      operator,
+      aircraftClass: String(f.aircraftClass || ""),
+      altitudeFt: Number(f.altitude) || 0,
+      speedKt: Number(f.speed) || 0,
+      heading: Number(f.heading) || 0,
+      distMi: Math.round(dist * 100) / 100,
+      speedEnforcement: Math.round(se * 1000) / 10,
+      roadProximity: Math.round(rp * 1000) / 10,
+      highway: hw && hw.highway ? hw.highway : "",
+      pattern: hw && hw.pattern ? hw.pattern : "",
+      src: "leoflights",
+    });
+  }
+  // Highest speed-enforcement confidence first, then nearest.
+  flights.sort((a, b) => b.speedEnforcement - a.speedEnforcement || a.distMi - b.distMi);
+  const trimmed = flights.slice(0, FLIGHT_MAX_ALERTS);
+  const out = {
+    alerts: trimmed,
+    total: flights.length,
+    mode: "leoflights",
+    radiusMi: FLIGHT_RADIUS_MI,
+    scanned,
+    airborne,
+    flagged,
+    highways: highways.size,
+    center: { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 },
+  };
+  if (trimmed.length < flights.length) out.dropped = flights.length - trimmed.length;
+  if (alertsRes.status !== "fulfilled") out.warnings = ["speed-enforcement alerts feed unavailable; highway names omitted"];
+  return out;
+}
+
 /* --------------------------------------------------------------- routes --- */
 
 async function handleApi(request, env) {
@@ -1367,8 +1524,8 @@ async function handleApi(request, env) {
     return json({ ok: false, error: "method_not_allowed" }, 405);
   }
 
-  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps") {
-    return json({ ok: false, error: "bad_source", detail: "src must be wzsabre, trafficjson, gmaps or applemaps" }, 400);
+  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps" && src !== "leoflights") {
+    return json({ ok: false, error: "bad_source", detail: "src must be wzsabre, trafficjson, gmaps, applemaps or leoflights" }, 400);
   }
   const hasPos = url.searchParams.get("lat") !== null || request.method === "POST";
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (hasPos && lat === 0 && lon === 0)) {
@@ -1379,6 +1536,7 @@ async function handleApi(request, env) {
   try {
     const data = src === "gmaps" ? await fetchGoogleTraffic(lat, lon)
       : src === "applemaps" ? await fetchAppleTraffic(lat, lon)
+      : src === "leoflights" ? await fetchFlightAlerts(lat, lon)
       : await fetchWaze(lat, lon, src, env);
     return json({
       ok: true,
@@ -1418,10 +1576,11 @@ export default {
       return json({
         ok: true,
         service: "sentinel-map",
-        what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson' | 'gmaps' | 'applemaps'} for live alerts within 5 miles",
+        what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson' | 'gmaps' | 'applemaps' | 'leoflights'} for live alerts within 5 miles (leoflights: 10 miles)",
         radiusMi: RADIUS_MI,
         googleTraffic: "gmaps is the built-in unofficial Google Maps traffic-tile reader (traffic-only red/orange road segments)",
         appleTraffic: "applemaps is the built-in unofficial Apple Maps directions traffic reader (traffic-only red/orange road segments on sampled radial routes)",
+        leoFlights: "leoflights reads the public SpectreNav /leoflights feed and returns flagged aircraft within 10 miles (speed_enforcement >= 50% or road_proximity >= 85%)",
       });
     }
     return json({ ok: false, error: "method_not_allowed" }, 405);
@@ -1439,6 +1598,7 @@ export {
   protoLine,
   fetchGoogleTraffic,
   fetchAppleTraffic,
+  fetchFlightAlerts,
   googleTrafficTiles,
   decodeTrafficTilePng,
   trafficColorClass,

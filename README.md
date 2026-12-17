@@ -10,8 +10,9 @@ prefetched for cities.
 
 Sources: Waze RT (`wzTesla` / `wzSabre` — police + traffic), the built-in
 `gMaps` Google Maps traffic layer and built-in Apple Maps traffic layer (both
-always on; paint slow/heavy roads red/orange, traffic only), and the ExCam
-camera database.
+always on; paint slow/heavy roads red/orange, traffic only), the built-in
+**LEO flight tracker** (public SpectreNav `/leoflights` feed, 10-mile radius,
+checked every 60 s), and the ExCam camera database.
 
 ![dark map with police and traffic pills](assets/preview.png)
 
@@ -55,16 +56,31 @@ a deployed Worker.
   stretches as **red = heavy/slow, orange = moderate** road highlights. Traffic
   only, no pins or pills, not a selectable source or toggle. Apple's website
   exposes no police reports or area incident feed; unofficial, may break.
+- **Built-in LEO flight tracker (always on)** — while the page is open the
+  Worker reads the public feed behind <https://spectrenav.com/leoflights>
+  every **60 seconds** and looks for airborne aircraft within **10 miles** of
+  you whose model gives **speed enforcement ≥ 50%** or **road proximity ≥
+  85%**. Each flagged aircraft gets a purple map pin and a purple pill (same
+  layout as police pills: source badge, age, tail/operator, speed-enforcement
+  and road-proximity %, distance, direction arrow) — up to 4 pills at a time.
+  With voice on, each aircraft is announced once:
+  > Suspicious aircraft above, &lt;x&gt; miles away, &lt;x&gt;% confident.
+  
+  The spoken percentage is always the speed-enforcement value, never the road
+  proximity value. Flight pills sort above police pills, and police stay above
+  traffic. The source is unofficial and can break.
 - **Connection-status pills** — bottom-right chips show each active source
-  (`wzTesla` or `wzSabre`, built-in `gMaps`, built-in `Apple`, and `ExCam` when
-  cameras are on) with a coloured dot: green = live, amber = waiting/refreshing
-  or retrying after an error, red = failed with no data yet or not configured. They sit above the
-  error banner when one is shown, and on narrow screens stack top-left. The
-  Leaflet map-data attribution control was removed.
+  (`wzTesla` or `wzSabre`, built-in `gMaps`, built-in `Apple`, built-in
+  `LEO flights`, and `ExCam` when cameras are on) with a coloured dot: green =
+  live, amber = waiting/refreshing or retrying after an error, red = failed with
+  no data yet or not configured. They sit above the error banner when one is
+  shown, and on narrow screens stack top-left. The Leaflet map-data attribution
+  control was removed.
 - **On-demand 5-mile fetching** — when the page knows a position (GPS, saved
   position, `?lat=&lon=`, or Set location), it asks the bundled Worker for alerts
-  within 5 straight-line miles and repeats every 30 seconds while open. No
-  visitor, no request.
+  within 5 straight-line miles and repeats every 30 seconds while open. The LEO
+  flight tracker checks its 10-mile radius every 60 seconds on the same
+  on-demand cycle. No visitor, no request.
 - **Police alerts** — pills inside a 3 or 5 mile radius show age, thumbs-up
   count, street, distance and an arrow pointing at the pin. A pill stays until
   you leave its radius. A police report chimes (and optionally speaks) once when
@@ -95,8 +111,9 @@ a deployed Worker.
 GitHub Pages (static)          js/app.js + js/config.js
   index.html, css, assets      every 30 s POSTs {lat, lon, src} for the selected
   data/cameras-us.json         Waze source and POSTs src=gmaps and
-                               src=applemaps for the built-in traffic layers
-                               (only while open, 5-mile circle)
+                               src=applemaps for the built-in traffic layers,
+                               plus src=leoflights every 60 s for the 10-mile
+                               LEO flight tracker (only while open)
 
 Cloudflare Worker (free)       worker/worker.js
   receives lat/lon/src         for wzTesla/wzSabre: queries Waze RT for that
@@ -112,6 +129,11 @@ Cloudflare Worker (free)       worker/worker.js
                                requests to maps.apple.com around the 5-mile
                                circle and turns Apple's live route traffic
                                colors into the same red/orange road segments
+                               for leoflights: GETs spectrenav.com's public
+                               /api/flight/active feed and its alerts feed,
+                               keeps airborne aircraft within 10 miles with
+                               speed_enforcement >= 50% or road_proximity >=
+                               85%, one alert per aircraft (hex as id)
 
 GitHub Action (.github/workflows/deploy.yml)
   refreshes only the weekly ExCam camera database (or uses cache), stages the
@@ -172,6 +194,7 @@ curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=wzsabre"
 curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=trafficjson"
 curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=gmaps"
 curl "https://YOUR-WORKER.workers.dev/?lat=25.7617&lon=-80.1918&src=applemaps"
+curl "https://YOUR-WORKER.workers.dev/?lat=26.7282&lon=-80.094874&src=leoflights"
 ```
 
 Until `workerUrl` is set, the map shows a setup banner and fetches nothing.
@@ -191,7 +214,8 @@ The map can be used anywhere in the US: the Worker queries around whatever
 position the page reports, not a fixed list of cities.
 
 Debug helpers: `?src=wzsabre` (or `trafficjson`) selects the Waze source; the
-built-in gMaps and Apple traffic layers always load alongside it. `?demo=1` starts a slow 2-mile
+built-in gMaps and Apple traffic layers and the 10-mile LEO flight tracker
+always load alongside it. `?demo=1` starts a slow 2-mile
 demo loop; `?worker=http://127.0.0.1:8787` overrides the Worker URL for local
 testing without editing `js/config.js`.
 
@@ -243,13 +267,27 @@ the standard library is enough for the camera script.
   main roads, not every street); there are **no police reports, speed traps or
   area incident feed** — Apple's website exposes advisories only along a
   requested route — and Apple can change or rate-limit the endpoint.
+- **LEO flights (`leoflights`):** reads the public JSON feed behind
+  <https://spectrenav.com/leoflights> (`/api/flight/active` plus
+  `/api/flight/speed-enforcement-alerts?type=all` for highway names), no account
+  or key. Airborne aircraft within **10 miles** of the visitor are returned when
+  the feed's model gives `speed_enforcement >= 0.50` **or**
+  `road_proximity >= 0.85`; each becomes a purple pin + pill (source badge, age,
+  tail/callsign, operator, both percentages, distance, direction arrow) and,
+  once per aircraft with voice on, one spoken warning using the
+  speed-enforcement percentage. The page polls it every **60 seconds** while
+  open. Limits: it is only as current as SpectreNav's feed (aircraft update
+  every few seconds, list itself is nationwide and short); the percentages are
+  model scores, not proof of enforcement; no speed traps, no reports/votes; the
+  feed is an unofficial scrape and may break or rate-limit. The Worker reports
+  `scanned`, `airborne`, `flagged` and `warnings` in its JSON.
 - **Waze (`wzTesla`, `wzSabre`):** the only free source used here that carries
   police reports, speed traps, hazard/incident types, thumbs-up votes and street
   names. It is an internal app protocol, not a public API.
 - If you later have a paid key for a provider that exposes structured incident
-  JSON, the Worker can grow another connector beside `gmaps` / `applemaps`; the
-  two Waze police sources and the built-in Google and Apple traffic layers are
-  the live ones here.
+  JSON, the Worker can grow another connector beside `gmaps` / `applemaps` /
+  `leoflights`; the two Waze police sources, the built-in Google and Apple
+  traffic layers and the LEO flight tracker are the live ones here.
 
 ## Data limits
 
@@ -272,6 +310,11 @@ the standard library is enough for the camera script.
   every residential street; segments are approximate and it is traffic-only.
   Check `queries`, `routes`, `warnings` and `dropped` in the Worker JSON if
   Apple throttles requests.
+- `leoflights` covers a 10-mile radius and is checked every 60 s; its alert
+  thresholds (speed enforcement ≥ 50% or road proximity ≥ 85%) come from
+  SpectreNav's published model probabilities, so a quiet area can show no
+  aircraft for hours and a flagged aircraft is a hint, not a certainty. The
+  spoken "confident" percentage is the speed-enforcement score.
 - On-demand requests are only made while the page is open. Closing the page or
   losing location stops fetching.
 
