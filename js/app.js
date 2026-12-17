@@ -779,7 +779,7 @@
       lvl = age < 90000 ? "ok" : "warn";
       desc = "live · " + ageShort(age);
     }
-    return sourceChip(lvl, "Apple", desc, "apple");
+    return sourceChip(lvl, "Apple Maps", desc, "apple");
   }
 
   function flightsChip() {
