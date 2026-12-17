@@ -11,6 +11,7 @@
   const MI = 1609.344;
   const FETCH_RADIUS_MI = 5;
   const POLICE_ALERT_MI = 3;
+  const OTHER_ALERT_MI = 1.5;
   const FLIGHT_ALERT_MI = 10;
   const REFRESH_MS = 30000;
   const FLIGHT_REFRESH_MS = 60000;
@@ -112,6 +113,7 @@
   let lastPills = new Set();
   let alertedPolice = new Set();
   let alertedFlights = new Set();
+  let alertedTraffic = new Set();
   let audioCtx = null;
   let activeController = null;
   let activeRequest = 0;
@@ -950,7 +952,11 @@
     const bounds = map.getBounds().pad(0.2);
     const center = map.getCenter();
     const prio = (a) => (a.kind === "flight" ? 0 : a.kind === "police" ? 1 : a.kind === "traffic" ? 2 : 3);
-    const cands = alertItems().filter((a) => bounds.contains([a.lat, a.lon]));
+    const cands = alertItems().filter((a) => {
+      if (!bounds.contains([a.lat, a.lon])) return false;
+      if (!S.pos || a.kind === "flight") return true;
+      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= FETCH_RADIUS_MI * MI;
+    });
     cands.sort((a, b) => {
       const pa = prio(a), pb = prio(b);
       if (pa !== pb) return pa - pb;
@@ -1136,7 +1142,11 @@
 
     const inAlertRange = (a) => {
       if (!S.pos) return false;
-      const limitMi = a.kind === "flight" ? FLIGHT_ALERT_MI + 0.1 : S.radiusMi;
+      const limitMi = a.kind === "flight"
+        ? FLIGHT_ALERT_MI + 0.1
+        : a.kind === "police"
+          ? POLICE_ALERT_MI
+          : OTHER_ALERT_MI;
       return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= limitMi * 1.609344;
     };
 
@@ -1179,8 +1189,10 @@
         const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
         el.querySelector(".pill-title").innerHTML = "Suspicious aircraft" +
           (name ? ' <span class="sub">' + esc(name) + "</span>" : "");
-        el.querySelector(".thumbs").textContent = "Speed " + Math.round(Number(a.speedEnforcement) || 0) + "%";
-        el.querySelector(".street").textContent = "· Road " + Math.round(Number(a.roadProximity) || 0) + "%" +
+        el.querySelector(".thumbs").innerHTML = "<strong>Speed Enforcement " +
+          Math.round(Number(a.speedEnforcement) || 0) + "%</strong>";
+        el.querySelector(".street").textContent = "· Road Proximity " +
+          Math.round(Number(a.roadProximity) || 0) + "%" +
           (a.operator ? " · " + a.operator : "") + (a.highway ? " · " + a.highway : "");
       } else {
         el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
@@ -1206,6 +1218,7 @@
     if (announce) {
       announcePolice(shown);
       announceFlights(shown);
+      announceTraffic(shown);
     }
     lastPills = nowIn;
   }
@@ -1237,6 +1250,36 @@
     if (S.voice && "speechSynthesis" in window) {
       try {
         const text = fresh.map((f) => policeSpeech(f.a, f.dist)).join(" ");
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = 1.02;
+        speechSynthesis.speak(u);
+      } catch (e) {  }
+    }
+  }
+
+  function trafficSpeech(a, distMi) {
+    const road = String(a.street || "").trim() || "UNKNOWN";
+    return "Traffic alert: " + titleFor(a) + " " + distMi.toFixed(1) + " miles ahead on " + road + ".";
+  }
+
+  function announceTraffic(shown) {
+    if (!S.pos) return;
+    const fresh = [];
+    for (const a of shown) {
+      if (a.kind !== "traffic") continue;
+      const key = pillKey(a);
+      if (alertedTraffic.has(key)) continue;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      if (dist > OTHER_ALERT_MI) continue;
+      alertedTraffic.add(key);
+      fresh.push({ a, dist });
+    }
+    if (!fresh.length) return;
+    fresh.sort((x, y) => x.dist - y.dist);
+    if (S.sound) chime();
+    if (S.voice && "speechSynthesis" in window) {
+      try {
+        const text = fresh.map((f) => trafficSpeech(f.a, f.dist)).join(" ");
         const u = new SpeechSynthesisUtterance(text);
         u.rate = 1.02;
         speechSynthesis.speak(u);
@@ -1395,6 +1438,7 @@
     S.lastFetchCenter = null;
     S.lastFetchStart = 0;
     alertedPolice.clear();
+    alertedTraffic.clear();
     lastPills = new Set();
     updateSourceUI();
     rebuildAll();

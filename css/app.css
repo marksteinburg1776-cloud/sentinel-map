@@ -237,7 +237,7 @@ button { font-family: inherit; }
   font-size: 12.5px;
   color: var(--muted);
 }
-.pill-meta b { color: var(--text); font-weight: 650; }
+.pill-meta b, .pill-meta strong { color: var(--text); font-weight: 700; }
 .pill-meta .thumbs { color: #c7d7e8; }
 .pill-dist { color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
 
