@@ -60,6 +60,7 @@
     trafficjson: "wzTesla",
     wzsabre: "wzSabre",
     gmaps: "gMaps",
+    applemaps: "Apple",
     excam: "ExCam",
   };
 
@@ -75,8 +76,9 @@
     fetching: false,
     lastFetchStart: 0,
     lastFetchCenter: null,
-    // Built-in gMaps traffic layer (always on, never a selectable source).
+    // Built-in traffic layers (always on, never selectable sources).
     gmaps: { data: null, at: 0, error: null, fetching: false, center: null },
+    apple: { data: null, at: 0, error: null, fetching: false, center: null },
     cams: null,
     camsAt: 0,
     camsError: false,
@@ -102,6 +104,8 @@
   let alertMarkers = [];
   let gmapsController = null;
   let gmapsRequest = 0;
+  let appleController = null;
+  let appleRequest = 0;
   let pillEls = new Map();
   let lastPills = new Set();
   let alertedPolice = new Set();
@@ -420,9 +424,10 @@
   async function loadFeed() {
     if (!WORKER_URL || !S.pos) { updateLive(); return; }
     const center = { lat: S.pos.lat, lon: S.pos.lon };
-    // The built-in gMaps traffic layer refreshes on the same on-demand cycle,
+    // The built-in traffic layers refresh on the same on-demand cycle,
     // independent of which Waze source is selected (and even if that fails).
     loadGmaps(center);
+    loadApple(center);
     if (S.fetching) return;
 
     const reqId = ++activeRequest;
@@ -528,7 +533,7 @@
       };
       S.gmaps.at = Date.now();
       S.gmaps.error = null;
-      refreshGmaps();
+      refreshTraffic();
     } catch (e) {
       if (reqId !== gmapsRequest) return;
       S.gmaps.error = (e && e.message) || "network";
@@ -542,26 +547,86 @@
     }
   }
 
-  // Paint the gMaps road segments: heavy = red, moderate/slow = orange. These
-  // are road highlights on the map, never pins or pills.
-  function refreshGmaps() {
+  async function loadApple(center) {
+    if (!WORKER_URL || !center) { updateSourceStatus(); return; }
+    if (S.apple.fetching) {
+      const cur = S.apple.center;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      if (moved > 0.75) {
+        appleRequest++;
+        if (appleController) appleController.abort();
+        appleController = null;
+        S.apple.fetching = false;
+      } else {
+        return;
+      }
+    }
+    const reqId = ++appleRequest;
+    S.apple.center = center;
+    S.apple.fetching = true;
+    S.apple.error = null;
+    updateSourceStatus();
+    const ctrl = new AbortController();
+    appleController = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const res = await fetch(WORKER_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src: "applemaps" }),
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* not JSON */ }
+      if (reqId !== appleRequest) return;
+      if (!res.ok || !data || !data.ok || !Array.isArray(data.traffic)) {
+        throw new Error((data && (data.message || data.error)) || ("Apple backend returned HTTP " + res.status));
+      }
+      S.apple.data = {
+        traffic: data.traffic,
+        heavy: Number(data.heavy) || 0,
+        slow: Number(data.slow) || 0,
+      };
+      S.apple.at = Date.now();
+      S.apple.error = null;
+      refreshTraffic();
+    } catch (e) {
+      if (reqId !== appleRequest) return;
+      S.apple.error = (e && e.message) || "network";
+    } finally {
+      clearTimeout(timeout);
+      if (reqId === appleRequest) {
+        S.apple.fetching = false;
+        appleController = null;
+        updateSourceStatus();
+      }
+    }
+  }
+
+  // Paint the built-in traffic road segments (gMaps + Apple): heavy = red,
+  // moderate/slow = orange. These are road highlights, never pins or pills.
+  function refreshTraffic() {
     if (!trafficLayer) return;
     trafficLayer.clearLayers();
-    const data = S.gmaps.data;
-    if (!data || !Array.isArray(data.traffic)) return;
-    for (const seg of data.traffic) {
-      if (!seg || !Array.isArray(seg.a) || !Array.isArray(seg.b)) continue;
-      const heavy = seg.k === "h";
-      L.polyline([seg.a, seg.b], {
-        pane: "traffic",
-        color: heavy ? "#f05252" : "#fb923c",
-        weight: heavy ? 8 : 7,
-        opacity: 0.82,
-        lineCap: "round",
-        lineJoin: "round",
-        interactive: false,
-      }).addTo(trafficLayer);
-    }
+    const draw = (data) => {
+      if (!data || !Array.isArray(data.traffic)) return;
+      for (const seg of data.traffic) {
+        if (!seg || !Array.isArray(seg.a) || !Array.isArray(seg.b)) continue;
+        const heavy = seg.k === "h";
+        L.polyline([seg.a, seg.b], {
+          pane: "traffic",
+          color: heavy ? "#f05252" : "#fb923c",
+          weight: heavy ? 8 : 7,
+          opacity: 0.82,
+          lineCap: "round",
+          lineJoin: "round",
+          interactive: false,
+        }).addTo(trafficLayer);
+      }
+    };
+    draw(S.gmaps.data);
+    draw(S.apple.data);
   }
 
   async function loadCams() {
@@ -610,7 +675,7 @@
   }
 
   // Corner connection pills: the selected Waze source (police + traffic), the
-  // built-in gMaps traffic layer (always on), and ExCam when cameras are shown.
+  // built-in gMaps and Apple traffic layers (always on), and ExCam when shown.
   function sourceChip(lvl, name, desc, kind) {
     return '<span class="src-chip ' + lvl + '" data-source="' + esc(kind) + '" title="' +
       esc(name + " · " + desc) + '"><i></i><b>' + esc(name) + "</b><span>" + esc(desc) + "</span></span>";
@@ -638,6 +703,28 @@
     return sourceChip(lvl, "gMaps", desc, "gmaps");
   }
 
+  function appleChip() {
+    const a = S.apple;
+    let lvl = "warn";
+    let desc = "waiting";
+    if (!WORKER_URL) {
+      lvl = "off"; desc = "not configured";
+    } else if (!S.pos) {
+      lvl = "warn"; desc = "waiting for location";
+    } else if (a.fetching) {
+      lvl = a.data ? "ok" : "warn";
+      desc = a.data ? "refreshing…" : "connecting…";
+    } else if (a.error) {
+      lvl = a.data && a.at ? "warn" : "off";
+      desc = a.data && a.at ? "error · retrying" : "unavailable";
+    } else if (a.data && a.at) {
+      const age = Math.max(0, Date.now() - a.at);
+      lvl = age < 90000 ? "ok" : "warn";
+      desc = "live · " + ageShort(age);
+    }
+    return sourceChip(lvl, "Apple", desc, "apple");
+  }
+
   function updateSourceStatus() {
     const box = $("sourceStatus");
     if (!box) return;
@@ -663,6 +750,7 @@
     }
     let html = sourceChip(lvl, srcName, desc, "alerts");
     html += gmapsChip();
+    html += appleChip();
     if (S.layers.speed || S.layers.red) {
       if (S.cams && S.cams.cams) {
         html += sourceChip("ok", "ExCam", S.cams.cams.length.toLocaleString("en-US") + " cams", "cameras");
@@ -1161,7 +1249,7 @@
 
   function rebuildAll() {
     rebuildAlerts();
-    refreshGmaps();
+    refreshTraffic();
     updateCounts();
     updatePills(true);
     updateCoverageBanner();
@@ -1226,7 +1314,7 @@
       info.textContent =
         "Last fetched " + ageShort(Date.now() - S.feedAt) + " for " + S.pos.lat.toFixed(3) + ", " + S.pos.lon.toFixed(3) +
         " (within 5 mi). Next refresh in up to 30 s while this page stays open. Source: " +
-        (SRC_LABEL[S.source] || S.source) + " only, plus the built-in gMaps traffic layer.";
+        (SRC_LABEL[S.source] || S.source) + " only, plus the built-in gMaps and Apple traffic layers.";
     } else {
       info.textContent = "Requesting alerts within 5 miles of your position from " + (SRC_LABEL[S.source] || S.source) + "…";
     }

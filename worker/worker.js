@@ -9,6 +9,9 @@
      trafficjson  one viewport around the spot (the Traffic.json recipe)
      gmaps        built-in unofficial Google Maps traffic-tile reader: returns
                   colored road segments (traffic only, never pins or pills)
+     applemaps    built-in Apple Maps traffic reader: samples the Apple Maps website's
+                  driving-directions service along 12 radial routes and returns the
+                  live traffic-coloured road segments (traffic only, no pins or pills)
 
    Nothing is scheduled or pre-fetched for cities. No visitor = no requests.
 
@@ -29,6 +32,9 @@ const RADIUS_MI = 5;
 const MAX_ALERTS = 150;
 const GMAPS_MAX_SEGMENTS = 900;
 const GMAPS_ZOOM = 12;
+const APPLE_MAX_SEGMENTS = 700;
+const APPLE_SAMPLE_MI = 4.8;
+const APPLE_BEARINGS = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330];
 const UPSTREAM_TIMEOUT_MS = 30000;
 const QUERY_DELAY_MS = 350;
 const MAX_AGE_MS = {
@@ -1172,6 +1178,170 @@ async function fetchGoogleTraffic(lat, lon) {
   return out;
 }
 
+/* ------------------------------------------------------ apple maps traffic --- */
+
+/* The Apple Maps web app (maps.apple.com) has no area-wide traffic tile or
+   incident layer we can request. Its driving-directions service, however,
+   returns live Apple traffic: each route leg carries trafficColor (0 stopped,
+   1 slow, 2 medium, 3/4 fast), trafficColorOffset (metres along the leg) and
+   decodedPathLeg (lat/lng + offsetCm). The web app needs no account: a POST to
+   /data/direction with a driving request and analyticMetadata returns the
+   routes as JSON. We sample 12 short radial routes around the spot (each
+   yields up to 3 alternatives) and turn every non-fast (0/1/2) stretch inside
+   the 5 miles into red/orange road segments, the same shape gmaps returns.
+
+   This is live traffic flow only: Apple's website exposes no police reports
+   or area incident feed, and the connector is unofficial, so it can break. */
+
+const APPLE_DIRECTIONS_URL = "https://maps.apple.com/data/direction?lang=en-US";
+const APPLE_HEADERS = {
+  "content-type": "application/json",
+  "accept": "*/*",
+  "origin": "https://maps.apple.com",
+  "referer": "https://maps.apple.com/",
+  "accept-language": "en-US",
+  "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.7977.167 Safari/537.36",
+};
+
+const appleRound = (n) => Math.round(n * 1e6) / 1e6;
+
+function appleDestination(lat, lon, bearingDeg, distMi) {
+  const d = distMi / EARTH_RADIUS_MI;
+  const b = (bearingDeg * Math.PI) / 180;
+  const p1 = (lat * Math.PI) / 180;
+  const l1 = (lon * Math.PI) / 180;
+  const p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b));
+  const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
+  return { lat: (p2 * 180) / Math.PI, lon: (l2 * 180) / Math.PI };
+}
+
+async function fetchAppleDirection(lat, lon, dest) {
+  const body = JSON.stringify({
+    locations: [
+      { location: { latitude: lat, longitude: lon } },
+      { location: { latitude: dest.lat, longitude: dest.lon } },
+    ],
+    dirflg: "driving",
+    dcc: "US",
+    analyticMetadata: {
+      appIdentifier: "com.apple.MapsWeb",
+      appMajorVersion: "1",
+      appMinorVersion: "1.8.293",
+      serviceTag: { tag: "7d3c1e6a-2b4f-4c8d-9e1a-5f6b7c8d9e0f" },
+    },
+  });
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(APPLE_DIRECTIONS_URL, {
+        method: "POST",
+        headers: APPLE_HEADERS,
+        body,
+        signal: timeoutSignal(12000),
+      });
+      const text = await res.text();
+      if (!res.ok || text.charAt(0) !== "{") {
+        throw new Error("HTTP " + res.status + (text.length ? " (" + text.slice(0, 40).replace(/\s+/g, " ") + ")" : ""));
+      }
+      const data = JSON.parse(text);
+      if (!data || !Array.isArray(data.waypointRoute)) throw new Error("no routes in Apple response");
+      return data;
+    } catch (e) {
+      lastErr = e;
+      if (attempt === 0) await sleep(250);
+    }
+  }
+  throw lastErr || new Error("Apple directions request failed");
+}
+
+async function fetchAppleTraffic(lat, lon) {
+  const targets = APPLE_BEARINGS.map((b) => ({
+    bearing: b,
+    dest: appleDestination(lat, lon, b, APPLE_SAMPLE_MI),
+  }));
+  const warnings = [];
+  const raw = new Map();
+  let okCount = 0;
+  let routeCount = 0;
+  const results = await Promise.all(
+    targets.map(async (t) => {
+      try {
+        return await fetchAppleDirection(lat, lon, t.dest);
+      } catch (e) {
+        warnings.push("bearings " + t.bearing + ": " + ((e && e.message) || String(e)));
+        return null;
+      }
+    })
+  );
+  for (const data of results) {
+    if (!data) continue;
+    okCount++;
+    for (const wr of data.waypointRoute || []) {
+      for (const leg of wr.routeLeg || []) {
+        routeCount++;
+        const path = leg.decodedPathLeg || [];
+        const colors = leg.trafficColor || [];
+        const offsets = leg.trafficColorOffset || [];
+        if (!path.length || !colors.length) continue;
+        for (let i = 0; i < colors.length; i++) {
+          const c = Number(colors[i]);
+          if (!(c <= 2)) continue; // 3/4 = fast/normal traffic, leave the road uncoloured
+          const startM = Number(offsets[i]) || 0;
+          const endM = i + 1 < offsets.length ? Number(offsets[i + 1]) : (Number(leg.distance) || Infinity);
+          const pts = [];
+          for (const p of path) {
+            const posM = (Number(p.offsetCm) || 0) / 100;
+            if (posM >= startM && posM < endM && p.location && Number.isFinite(p.location.lat) && Number.isFinite(p.location.lng)) {
+              pts.push(p.location);
+            }
+          }
+          for (let k = 0; k + 1 < pts.length; k++) {
+            const a = pts[k];
+            const b = pts[k + 1];
+            const midLat = (a.lat + b.lat) / 2;
+            const midLon = (a.lng + b.lng) / 2;
+            if (haversineMi(lat, lon, midLat, midLon) > RADIUS_MI + 0.25) continue;
+            const len = haversineMi(a.lat, a.lng, b.lat, b.lng);
+            if (len < 0.004 || len > 0.6) continue;
+            const seg = {
+              k: c <= 1 ? "h" : "m",
+              a: [appleRound(a.lat), appleRound(a.lng)],
+              b: [appleRound(b.lat), appleRound(b.lng)],
+              n: len,
+            };
+            const key = [seg.a.join(","), seg.b.join(",")].sort().join("|");
+            const old = raw.get(key);
+            if (!old || (seg.k === "h" && old.k !== "h")) raw.set(key, seg);
+          }
+        }
+      }
+    }
+  }
+  if (!okCount) {
+    throw new WazeError("apple maps directions failed (" + (warnings[0] || "no response") + ")");
+  }
+
+  // Heavy (red) first, then longer stretches. One flat list of two-point
+  // segments, exactly like gmaps, so the page paints them as road highlights.
+  const kept = [...raw.values()].sort((a, b) => (b.k === "h") - (a.k === "h") || b.n - a.n);
+  const trimmed = kept.slice(0, APPLE_MAX_SEGMENTS);
+  const traffic = trimmed.map((s, i) => ({ id: "ap-" + i, k: s.k, a: s.a, b: s.b }));
+  const out = {
+    alerts: [],
+    traffic,
+    heavy: traffic.filter((s) => s.k === "h").length,
+    slow: traffic.filter((s) => s.k !== "h").length,
+    queries: okCount,
+    routes: routeCount,
+    total: kept.length,
+    mode: "apple-traffic-routes",
+    center: { lat: appleRound(lat), lon: appleRound(lon) },
+  };
+  if (traffic.length < kept.length) out.dropped = kept.length - traffic.length;
+  if (warnings.length) out.warnings = warnings.slice(0, 3);
+  return out;
+}
+
 /* --------------------------------------------------------------- routes --- */
 
 async function handleApi(request, env) {
@@ -1197,8 +1367,8 @@ async function handleApi(request, env) {
     return json({ ok: false, error: "method_not_allowed" }, 405);
   }
 
-  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps") {
-    return json({ ok: false, error: "bad_source", detail: "src must be wzsabre, trafficjson or gmaps" }, 400);
+  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps") {
+    return json({ ok: false, error: "bad_source", detail: "src must be wzsabre, trafficjson, gmaps or applemaps" }, 400);
   }
   const hasPos = url.searchParams.get("lat") !== null || request.method === "POST";
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (hasPos && lat === 0 && lon === 0)) {
@@ -1207,7 +1377,9 @@ async function handleApi(request, env) {
 
   const started = Date.now();
   try {
-    const data = src === "gmaps" ? await fetchGoogleTraffic(lat, lon) : await fetchWaze(lat, lon, src, env);
+    const data = src === "gmaps" ? await fetchGoogleTraffic(lat, lon)
+      : src === "applemaps" ? await fetchAppleTraffic(lat, lon)
+      : await fetchWaze(lat, lon, src, env);
     return json({
       ok: true,
       src,
@@ -1246,9 +1418,10 @@ export default {
       return json({
         ok: true,
         service: "sentinel-map",
-        what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson' | 'gmaps'} for live alerts within 5 miles",
+        what: "POST {lat, lon, src: 'wzsabre' | 'trafficjson' | 'gmaps' | 'applemaps'} for live alerts within 5 miles",
         radiusMi: RADIUS_MI,
         googleTraffic: "gmaps is the built-in unofficial Google Maps traffic-tile reader (traffic-only red/orange road segments)",
+        appleTraffic: "applemaps is the built-in unofficial Apple Maps directions traffic reader (traffic-only red/orange road segments on sampled radial routes)",
       });
     }
     return json({ ok: false, error: "method_not_allowed" }, 405);
@@ -1265,6 +1438,7 @@ export {
   fBytes,
   protoLine,
   fetchGoogleTraffic,
+  fetchAppleTraffic,
   googleTrafficTiles,
   decodeTrafficTilePng,
   trafficColorClass,

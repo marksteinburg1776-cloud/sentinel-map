@@ -9,8 +9,9 @@ position, and refreshed **every 30 seconds**. Nothing is scheduled or
 prefetched for cities.
 
 Sources: Waze RT (`wzTesla` / `wzSabre` — police + traffic), the built-in
-`gMaps` Google Maps traffic layer (always on; paints slow/heavy roads red/orange,
-traffic only), and the ExCam camera database.
+`gMaps` Google Maps traffic layer and built-in Apple Maps traffic layer (both
+always on; paint slow/heavy roads red/orange, traffic only), and the ExCam
+camera database.
 
 ![dark map with police and traffic pills](assets/preview.png)
 
@@ -22,11 +23,11 @@ traffic only), and the ExCam camera database.
 
 More: [settings sources list](docs/screenshots/settings-sources-list.png).
 
-The gMaps traffic layer is built in on both maps: red = heavy traffic, orange =
-slow/moderate. It has no pins or pills and is not a selectable source or a
-toggle. Road-source attribution in the map corner has been removed; the
-bottom-right corner shows connection chips for the active police source, gMaps
-and ExCam.
+The gMaps and Apple Maps traffic layers are built in on both maps: red = heavy
+traffic, orange = slow/moderate. They have no pins or pills and are not
+selectable sources or toggles. Road-source attribution in the map corner has
+been removed; the bottom-right corner shows connection chips for the active
+police source, gMaps, Apple and ExCam.
 
 These captures are from the local test build (page on a local server, bundled
 Worker running under Node, Miami coordinates `25.7617, -80.1918`). The live
@@ -47,10 +48,17 @@ a deployed Worker.
   heavy traffic, orange = slow/moderate**. It is not under Police sources, not a
   button and not a toggle, and adds no pins or pills. Traffic only: no police,
   no speed traps, no street names, no report times or votes.
+- **Built-in Apple Maps traffic colors (always on)** — every refresh the Worker
+  also posts short driving-direction requests (12 radial routes around your 5
+  miles) to the Apple Maps website, reads the live traffic colors Apple returns
+  along those routes (`trafficColor` + `decodedPathLeg`) and paints the non-fast
+  stretches as **red = heavy/slow, orange = moderate** road highlights. Traffic
+  only, no pins or pills, not a selectable source or toggle. Apple's website
+  exposes no police reports or area incident feed; unofficial, may break.
 - **Connection-status pills** — bottom-right chips show each active source
-  (`wzTesla` or `wzSabre`, built-in `gMaps`, and `ExCam` when cameras are on)
-  with a coloured dot: green = live, amber = waiting/refreshing or retrying after
-  an error, red = failed with no data yet or not configured. They sit above the
+  (`wzTesla` or `wzSabre`, built-in `gMaps`, built-in `Apple`, and `ExCam` when
+  cameras are on) with a coloured dot: green = live, amber = waiting/refreshing
+  or retrying after an error, red = failed with no data yet or not configured. They sit above the
   error banner when one is shown, and on narrow screens stack top-left. The
   Leaflet map-data attribution control was removed.
 - **On-demand 5-mile fetching** — when the page knows a position (GPS, saved
@@ -68,15 +76,15 @@ a deployed Worker.
 - **Traffic incidents** — accidents, jams, hazards, closures, construction,
   de-duplicated and never stacked on top of each other. Police pills always
   sort above traffic/construction pills for both `wzTesla` and `wzSabre`, even
-  when new ones arrive later. The built-in gMaps layer adds colored road
-  highlights (no pins/pills) for heavy and slow stretches.
+  when new ones arrive later. The built-in gMaps and Apple layers add colored
+  road highlights (no pins/pills) for heavy and slow stretches.
 - **Cameras** — speed and red-light cameras from the free wzSabre ExCam database
   (about 12k US cameras), plus mobile-camera reports from Waze. Cameras are a
   static layer refreshed weekly; they are not part of the 30-second alert fetch.
 - **Every item shows its source** — each Waze pill and popup carries the source
-  it came from (`wzTesla` or `wzSabre`), and gMaps traffic is shown as colored
-  roads plus its own `gMaps` status chip. Speed traps are **not** taken from
-  Google Maps.
+  it came from (`wzTesla` or `wzSabre`), and gMaps / Apple traffic is shown as
+  colored roads plus its own `gMaps` / `Apple` status chip. Speed traps are
+  **not** taken from Google Maps or Apple Maps.
 - **Tesla-friendly:** large touch targets, dark map by default, no hover-only
   controls, no scrolling page, geolocation with manual fallback, day/night,
   fullscreen, chime and optional spoken police alerts.
@@ -86,8 +94,9 @@ a deployed Worker.
 ```
 GitHub Pages (static)          js/app.js + js/config.js
   index.html, css, assets      every 30 s POSTs {lat, lon, src} for the selected
-  data/cameras-us.json         Waze source and POSTs src=gmaps for the built-in
-                               traffic layer (only while open, 5-mile circle)
+  data/cameras-us.json         Waze source and POSTs src=gmaps and
+                               src=applemaps for the built-in traffic layers
+                               (only while open, 5-mile circle)
 
 Cloudflare Worker (free)       worker/worker.js
   receives lat/lon/src         for wzTesla/wzSabre: queries Waze RT for that
@@ -99,6 +108,10 @@ Cloudflare Worker (free)       worker/worker.js
                                tiles covering that 5-mile circle, decodes them
                                in the Worker and returns heavy (red) / slow
                                (orange) road segments (traffic only, no pins)
+                               for applemaps: posts 12 short driving-direction
+                               requests to maps.apple.com around the 5-mile
+                               circle and turns Apple's live route traffic
+                               colors into the same red/orange road segments
 
 GitHub Action (.github/workflows/deploy.yml)
   refreshes only the weekly ExCam camera database (or uses cache), stages the
@@ -158,6 +171,7 @@ Test it directly:
 curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=wzsabre"
 curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=trafficjson"
 curl "https://YOUR-WORKER.workers.dev/?lat=32.5093&lon=-92.1193&src=gmaps"
+curl "https://YOUR-WORKER.workers.dev/?lat=25.7617&lon=-80.1918&src=applemaps"
 ```
 
 Until `workerUrl` is set, the map shows a setup banner and fetches nothing.
@@ -177,7 +191,7 @@ The map can be used anywhere in the US: the Worker queries around whatever
 position the page reports, not a fixed list of cities.
 
 Debug helpers: `?src=wzsabre` (or `trafficjson`) selects the Waze source; the
-built-in gMaps layer always loads alongside it. `?demo=1` starts a slow 2-mile
+built-in gMaps and Apple traffic layers always load alongside it. `?demo=1` starts a slow 2-mile
 demo loop; `?worker=http://127.0.0.1:8787` overrides the Worker URL for local
 testing without editing `js/config.js`.
 
@@ -214,17 +228,28 @@ the standard library is enough for the camera script.
   rate-limit or block datacenter IPs (Cloudflare Workers included). No HTML/JS
   scraping and no key are involved. **Speed traps are not taken from Google
   Maps.**
-- **Apple Maps:** not included. Apple's web maps ship proprietary binary vector
-  tiles through MapKit with no traffic-camera or incident layer request the
-  Worker can read, MapKit JS requires a paid Apple Developer membership, and
-  there is no free public incident or community speed-trap feed. Nothing is
-  scraped from Apple Maps.
+- **Apple Maps (`applemaps`):** the Apple Maps website (maps.apple.com) indeed
+  renders its map from proprietary binary vector tiles and has **no area-wide
+  traffic tile or incident layer request** that a third party can read. But its
+  driving-directions service (`POST /data/direction`) returns JSON with live
+  Apple traffic colours along each route (`trafficColor`: 0 stopped, 1 slow,
+  2 medium, 3/4 fast), the path (`decodedPathLeg`) and advisory notices. The
+  Worker samples 12 short radial driving routes (4.8 mi each, 3 alternatives
+  per request) around the visitor's 5 miles and converts every stopped/slow
+  stretch to red and every medium stretch to orange road segments, the same
+  format as `gmaps`. It needs no account or API key (just the web app's own
+  request shape), is always on, traffic-only, and produces no pins or pills.
+  Limits: traffic is only seen along the sampled routes (a radial sample of
+  main roads, not every street); there are **no police reports, speed traps or
+  area incident feed** — Apple's website exposes advisories only along a
+  requested route — and Apple can change or rate-limit the endpoint.
 - **Waze (`wzTesla`, `wzSabre`):** the only free source used here that carries
   police reports, speed traps, hazard/incident types, thumbs-up votes and street
   names. It is an internal app protocol, not a public API.
 - If you later have a paid key for a provider that exposes structured incident
-  JSON, the Worker can grow another connector beside `gmaps`; the two Waze
-  police sources and the built-in Google traffic layer are the live ones here.
+  JSON, the Worker can grow another connector beside `gmaps` / `applemaps`; the
+  two Waze police sources and the built-in Google and Apple traffic layers are
+  the live ones here.
 
 ## Data limits
 
@@ -242,6 +267,11 @@ the standard library is enough for the camera script.
   around the visitor). It is built in and traffic-only, has no ages or street
   names, and its road segments are approximate. Check the tile count and warnings
   in the Worker JSON (`tiles`, `warnings`) if Google throttles requests.
+- `applemaps` samples Apple's live traffic only along 12 radial routes (three
+  alternatives each) out to 4.8 miles, so it colours main corridors rather than
+  every residential street; segments are approximate and it is traffic-only.
+  Check `queries`, `routes`, `warnings` and `dropped` in the Worker JSON if
+  Apple throttles requests.
 - On-demand requests are only made while the page is open. Closing the page or
   losing location stops fetching.
 
