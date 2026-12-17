@@ -788,7 +788,7 @@
       lvl = age < 90000 ? "ok" : "warn";
       desc = "live · " + ageShort(age);
     }
-    return sourceChip(lvl, "gMaps", desc, "gmaps");
+    return sourceChip(lvl, "Google Maps", desc, "gmaps");
   }
 
   function appleChip() {
@@ -832,7 +832,7 @@
       lvl = age < 150000 ? "ok" : "warn";
       desc = "live · " + ageShort(age);
     }
-    return sourceChip(lvl, "LEO flights", desc, "flights");
+    return sourceChip(lvl, "VASCAR", desc, "flights");
   }
 
   function updateSourceStatus() {

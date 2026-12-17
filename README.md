@@ -70,8 +70,8 @@ a deployed Worker.
   proximity value. Flight pills sort above police pills, and police stay above
   traffic. The source is unofficial and can break.
 - **Connection-status pills** — bottom-right chips show each active source
-  (`wzTesla` or `wzSabre`, built-in `gMaps`, built-in `Apple`, built-in
-  `LEO flights`, and `ExCam` when cameras are on) with a coloured dot: green =
+  (`wzTesla` or `wzSabre`, `Google Maps`, `Apple`, `VASCAR`, and `ExCam` when
+  cameras are on) with a coloured dot: green =
   live, amber = waiting/refreshing or retrying after an error, red = failed with
   no data yet or not configured. They sit above the error banner when one is
   shown, and on narrow screens stack top-left. The Leaflet map-data attribution
@@ -99,7 +99,7 @@ a deployed Worker.
   static layer refreshed weekly; they are not part of the 30-second alert fetch.
 - **Every item shows its source** — each Waze pill and popup carries the source
   it came from (`wzTesla` or `wzSabre`), and gMaps / Apple traffic is shown as
-  colored roads plus its own `gMaps` / `Apple` status chip. Speed traps are
+  colored roads plus its own `Google Maps` / `Apple` status chip. Speed traps are
   **not** taken from Google Maps or Apple Maps.
 - **Tesla-friendly:** large touch targets, dark map by default, no hover-only
   controls, no scrolling page, geolocation with manual fallback, day/night,
