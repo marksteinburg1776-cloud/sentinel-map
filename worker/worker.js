@@ -1401,6 +1401,572 @@ async function fetchFlightAlerts(lat, lon) {
   return out;
 }
 
+const DRIVESMARTER_UA = "DriveSmarter/4.13.1 (Android)";
+const DRIVESMARTER_AUTH_BASE = "https://api.drivesmarter.com/auth";
+const DRIVESMARTER_ALERTS_BASE = "https://alerts.drivealert.io/api/1_0";
+const DRIVESMARTER_TIMEOUT_MS = 15000;
+const DRIVESMARTER_TTL_MS = {
+  radar: 60 * 60 * 1000,
+  laser: 45 * 60 * 1000,
+  police: 90 * 60 * 1000,
+};
+const DRIVESMARTER_LIVE_TYPES = {
+  500: "X_BAND",
+  501: "KU_BAND",
+  502: "K_BAND",
+  503: "KA_BAND",
+  504: "POP",
+  505: "LASER",
+  506: "STRELKA",
+  507: "MULTA_CD",
+  508: "MULTA_CT",
+  509: "GATSO",
+  512: "GATSO_RT4",
+  513: "MESTA_210C",
+  514: "MESTA_FUSION",
+  515: "DAHUA",
+  516: "ACUSENSUS",
+  517: "HALO2",
+};
+
+class DriveSmarterError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = "DriveSmarterError";
+    this.code = code || "upstream";
+  }
+}
+
+const DS_AUTH = {
+  fingerprint: "",
+  token: "",
+  refreshToken: "",
+  email: "",
+  renewPromise: null,
+};
+
+const MD5_K = [];
+for (let i = 0; i < 64; i++) {
+  MD5_K.push(Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) | 0);
+}
+
+function md5Hex(input) {
+  const bytes = new TextEncoder().encode(String(input));
+  const len = bytes.length;
+  const bitLen = len * 8;
+  const paddedLen = (((len + 8) >> 6) + 1) << 6;
+  const msg = new Uint8Array(paddedLen);
+  msg.set(bytes);
+  msg[len] = 0x80;
+  const view = new DataView(msg.buffer);
+  view.setUint32(paddedLen - 8, bitLen >>> 0, true);
+  view.setUint32(paddedLen - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    const M = new Int32Array(16);
+    for (let i = 0; i < 16; i++) M[i] = view.getInt32(off + i * 4, true);
+    let A = a0;
+    let B = b0;
+    let C = c0;
+    let D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F;
+      let g;
+      if (i < 16) {
+        F = (B & C) | (~B & D);
+        g = i;
+      } else if (i < 32) {
+        F = (D & B) | (~D & C);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
+      } else {
+        F = C ^ (B | ~D);
+        g = (7 * i) % 16;
+      }
+      F = (F + A + MD5_K[i] + M[g]) | 0;
+      A = D;
+      D = C;
+      C = B;
+      const s = S[(i >> 4) * 4 + (i & 3)];
+      B = (B + ((F << s) | (F >>> (32 - s)))) | 0;
+    }
+    a0 = (a0 + A) | 0;
+    b0 = (b0 + B) | 0;
+    c0 = (c0 + C) | 0;
+    d0 = (d0 + D) | 0;
+  }
+
+  const out = new Uint8Array(16);
+  const ov = new DataView(out.buffer);
+  ov.setInt32(0, a0, true);
+  ov.setInt32(4, b0, true);
+  ov.setInt32(8, c0, true);
+  ov.setInt32(12, d0, true);
+  let hex = "";
+  for (let i = 0; i < 16; i++) hex += out[i].toString(16).padStart(2, "0");
+  return hex;
+}
+
+function dsEnv(env, names) {
+  if (!env) return "";
+  for (const name of names) {
+    const value = env[name];
+    if (value !== undefined && value !== null && String(value).trim() !== "") return String(value).trim();
+  }
+  return "";
+}
+
+function driveSmarterConfig(env) {
+  const email = dsEnv(env, ["DRIVESMARTER_EMAIL", "DRIVE_SMARTER_EMAIL", "DRIVESMART_EMAIL"]).toLowerCase();
+  const password = dsEnv(env, ["DRIVESMARTER_PASSWORD", "DRIVE_SMARTER_PASSWORD", "DRIVESMART_PASSWORD"]);
+  const envJwt = dsEnv(env, ["DRIVESMARTER_JWT_TOKEN", "DRIVE_SMARTER_JWT_TOKEN", "DRIVE_SMART_JWT_TOKEN", "DRIVESMARTER_TOKEN"]);
+  const enabledRaw = dsEnv(env, ["DRIVESMARTER_ENABLED", "DRIVE_SMARTER_ENABLED", "DRIVE_SMART_ENABLED"]);
+  const enabled = !/^(false|0|no|off)$/i.test(enabledRaw);
+  const aid = dsEnv(env, ["DRIVESMARTER_AID", "DRIVE_SMARTER_AID", "DRIVE_SMART_AID"]).toLowerCase();
+  const userId = dsEnv(env, ["DRIVESMARTER_USER_ID", "DRIVE_SMARTER_USER_ID", "DRIVE_SMART_USER_ID"]).toLowerCase();
+  const deviceName = dsEnv(env, ["DRIVESMARTER_DEVICE_NAME", "DRIVE_SMARTER_DEVICE_NAME", "DRIVE_SMART_DEVICE_NAME"]);
+  const radRaw = Number(dsEnv(env, ["DRIVESMARTER_RAD", "DRIVE_SMARTER_RAD", "DRIVE_SMART_RAD"]) || 20);
+  const rad = Number.isFinite(radRaw) && radRaw > 0 ? Math.round(radRaw) : 20;
+  return {
+    email,
+    password,
+    envJwt,
+    enabled,
+    configured: Boolean((email && password) || envJwt),
+    aid,
+    userId,
+    deviceName,
+    rad,
+  };
+}
+
+function jwtEmail(token) {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length < 2) return "";
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const payload = JSON.parse(new TextDecoder().decode(bytes));
+    const email = payload && (payload.email || payload.mail || payload.user_email || payload.upn);
+    return email ? String(email).trim().toLowerCase() : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function dsSyncConfig(cfg) {
+  const fingerprint = [cfg.envJwt, cfg.email, cfg.password].join("\n");
+  if (DS_AUTH.fingerprint !== fingerprint) {
+    DS_AUTH.fingerprint = fingerprint;
+    DS_AUTH.token = "";
+    DS_AUTH.refreshToken = "";
+    DS_AUTH.email = "";
+    DS_AUTH.renewPromise = null;
+  }
+  if (!DS_AUTH.token && cfg.envJwt) DS_AUTH.token = cfg.envJwt;
+}
+
+function dsExtractAuth(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const candidates = [payload.data, payload.result, payload];
+  for (const c of candidates) {
+    if (!c || typeof c !== "object") continue;
+    const token = c.jwtToken || c.jwt_token || c.accessToken || c.access_token || c.token || c.jwt;
+    if (!token) continue;
+    const refresh = c.refreshToken || c.refresh_token || "";
+    const email = c.email || c.userEmail || (c.user && c.user.email) || "";
+    return {
+      token: String(token),
+      refreshToken: refresh ? String(refresh) : "",
+      email: email ? String(email).trim().toLowerCase() : "",
+    };
+  }
+  return null;
+}
+
+async function dsAuthPost(path, body) {
+  let res;
+  let text = "";
+  try {
+    res = await fetch(DRIVESMARTER_AUTH_BASE + path, {
+      method: "POST",
+      headers: {
+        "user-agent": DRIVESMARTER_UA,
+        "content-type": "application/json",
+        "accept": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: timeoutSignal(DRIVESMARTER_TIMEOUT_MS),
+    });
+    text = await res.text();
+  } catch (e) {
+    const aborted = e && (e.name === "AbortError" || e.name === "TimeoutError");
+    throw new DriveSmarterError(
+      aborted ? "DriveSmarter sign-in timed out" : "DriveSmarter sign-in request failed",
+      aborted ? "timeout" : "upstream"
+    );
+  }
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch (e) {
+    data = null;
+  }
+  if (!res.ok) {
+    const detail = data && typeof data === "object" ? String(data.message || data.error || "").slice(0, 100) : "";
+    throw new DriveSmarterError(
+      "DriveSmarter sign-in failed (HTTP " + res.status + (detail ? ": " + detail : "") + ")",
+      "drivesmarter_auth"
+    );
+  }
+  return data;
+}
+
+async function dsLogin(cfg) {
+  if (!cfg.email || !cfg.password) {
+    throw new DriveSmarterError("DriveSmarter sign-in failed", "drivesmarter_auth");
+  }
+  const data = await dsAuthPost("/v0/user/login", {
+    email: cfg.email,
+    password: cfg.password,
+    fcmToken: "",
+    deviceType: 1,
+  });
+  const info = dsExtractAuth(data);
+  if (!info || !info.token) {
+    throw new DriveSmarterError("DriveSmarter sign-in did not return a token", "drivesmarter_auth");
+  }
+  DS_AUTH.token = info.token;
+  DS_AUTH.refreshToken = info.refreshToken || "";
+  DS_AUTH.email = info.email || cfg.email;
+}
+
+async function dsRenewOnce(cfg) {
+  if (DS_AUTH.renewPromise) return DS_AUTH.renewPromise;
+  DS_AUTH.renewPromise = (async () => {
+    const email = cfg.email || DS_AUTH.email || jwtEmail(DS_AUTH.token || cfg.envJwt);
+    if (email && DS_AUTH.refreshToken) {
+      try {
+        const data = await dsAuthPost("/v0/user/token-refresh", {
+          email,
+          refresh_token: DS_AUTH.refreshToken,
+        });
+        const info = dsExtractAuth(data);
+        if (info && info.token) {
+          DS_AUTH.token = info.token;
+          if (info.refreshToken) DS_AUTH.refreshToken = info.refreshToken;
+          if (info.email) DS_AUTH.email = info.email;
+          return true;
+        }
+      } catch (e) {
+        // Refresh failed; fall back to a fresh login when account credentials exist.
+      }
+    }
+    if (cfg.email && cfg.password) {
+      await dsLogin(cfg);
+      return true;
+    }
+    return false;
+  })();
+  try {
+    return await DS_AUTH.renewPromise;
+  } finally {
+    DS_AUTH.renewPromise = null;
+  }
+}
+
+async function dsEnsureToken(cfg) {
+  if (DS_AUTH.token) return DS_AUTH.token;
+  if (cfg.email && cfg.password) {
+    await dsLogin(cfg);
+    return DS_AUTH.token;
+  }
+  if (cfg.envJwt) {
+    DS_AUTH.token = cfg.envJwt;
+    return DS_AUTH.token;
+  }
+  throw new DriveSmarterError("DriveSmarter is not configured", "drivesmarter_not_configured");
+}
+
+async function dsRawGet(url, token) {
+  let res;
+  let text = "";
+  try {
+    res = await fetch(url, {
+      headers: {
+        "authorization": "Bearer " + token,
+        "user-agent": DRIVESMARTER_UA,
+        "accept": "application/json",
+      },
+      signal: timeoutSignal(DRIVESMARTER_TIMEOUT_MS),
+    });
+    text = await res.text();
+  } catch (e) {
+    const aborted = e && (e.name === "AbortError" || e.name === "TimeoutError");
+    throw new DriveSmarterError(
+      aborted ? "DriveSmarter request timed out" : "DriveSmarter request failed",
+      aborted ? "timeout" : "upstream"
+    );
+  }
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch (e) {
+    data = null;
+  }
+  return { res, data };
+}
+
+async function dsGetBoth(urls, cfg) {
+  let token = await dsEnsureToken(cfg);
+  let results = await Promise.all(urls.map((u) => dsRawGet(u, token)));
+  if (results.some((r) => r.res.status === 401)) {
+    const renewed = await dsRenewOnce(cfg);
+    if (!renewed) throw new DriveSmarterError("DriveSmarter authorization failed (HTTP 401)", "drivesmarter_auth");
+    token = DS_AUTH.token;
+    results = await Promise.all(urls.map((u) => dsRawGet(u, token)));
+  }
+  for (const r of results) {
+    if (r.res.ok) continue;
+    const detail = r.data && typeof r.data === "object" ? String(r.data.message || r.data.error || "").slice(0, 100) : "";
+    const code = r.res.status === 401 || r.res.status === 403 ? "drivesmarter_auth" : "upstream";
+    throw new DriveSmarterError("DriveSmarter HTTP " + r.res.status + (detail ? " (" + detail + ")" : ""), code);
+  }
+  return results.map((r) => r.data);
+}
+
+function dsItems(data) {
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === "object" && Array.isArray(data.items)) return data.items;
+  return null;
+}
+
+function dsConfidence(item) {
+  const hasRrank = item.rrank !== undefined && item.rrank !== null && item.rrank !== "";
+  const rr = Number(item.rrank);
+  if (hasRrank && Number.isFinite(rr) && rr > 0) {
+    const value = rr <= 1 ? rr * 100 : rr;
+    return Math.round(Math.max(0, Math.min(100, value)) * 10) / 10;
+  }
+  const hasTlvl = item.tlvl !== undefined && item.tlvl !== null && item.tlvl !== "";
+  const tl = Number(item.tlvl);
+  if (hasTlvl && Number.isFinite(tl)) {
+    if (tl === 1) return 60;
+    if (tl === 2) return 75;
+    if (tl === 3) return 90;
+  }
+  return 70;
+}
+
+function dsConfirmations(item, order) {
+  for (const key of order) {
+    const raw = item[key];
+    if (raw === undefined || raw === null || raw === "") continue;
+    const n = Number(raw);
+    if (Number.isFinite(n)) return Math.max(1, Math.min(9999, Math.round(n)));
+  }
+  return 1;
+}
+
+function dsObservedAt(item) {
+  for (const key of ["cdt", "rtime"]) {
+    const raw = item[key];
+    if (raw === undefined || raw === null || raw === "") continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n < 100000000000 ? n * 1000 : n;
+  }
+  return Date.now();
+}
+
+function dsDirection(item) {
+  const raw = item.hdng;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function mapDriveSmarterLive(item, now) {
+  if (!item || typeof item !== "object") return null;
+  const code = Number(item.type);
+  if (!Object.prototype.hasOwnProperty.call(DRIVESMARTER_LIVE_TYPES, code)) return null;
+  if (item.id === undefined || item.id === null || String(item.id).trim() === "") return null;
+  const lat = Number(item.lat);
+  const lon = Number(item.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  const type = code === 505 ? "laser" : "radar";
+  const observedAt = dsObservedAt(item);
+  const ttl = DRIVESMARTER_TTL_MS[type];
+  if (now - observedAt > ttl) return null;
+  const rawId = String(item.id).trim();
+  const out = {
+    id: "alert:" + rawId,
+    sourceAlertId: "alert:" + rawId,
+    type,
+    subtype: DRIVESMARTER_LIVE_TYPES[code],
+    lat: Math.round(lat * 1e6) / 1e6,
+    lon: Math.round(lon * 1e6) / 1e6,
+    confidence: dsConfidence(item),
+    confirmations: dsConfirmations(item, ["rep", "thu"]),
+    observedAt,
+    expiresAt: Math.min(observedAt + ttl, now + 7 * 24 * 3600 * 1000),
+    typeCode: code,
+  };
+  const direction = dsDirection(item);
+  if (direction !== null) out.direction = direction;
+  return out;
+}
+
+function mapDriveSmarterScout(item, now) {
+  if (!item || typeof item !== "object") return null;
+  if (Number(item.type) !== 600) return null;
+  if (item.id === undefined || item.id === null || String(item.id).trim() === "") return null;
+  const lat = Number(item.lat);
+  const lon = Number(item.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  const observedAt = dsObservedAt(item);
+  const ttl = DRIVESMARTER_TTL_MS.police;
+  if (now - observedAt > ttl) return null;
+  const rawId = String(item.id).trim();
+  const out = {
+    id: "scout:" + rawId,
+    sourceAlertId: "scout:" + rawId,
+    type: "police",
+    subtype: null,
+    lat: Math.round(lat * 1e6) / 1e6,
+    lon: Math.round(lon * 1e6) / 1e6,
+    confidence: dsConfidence(item),
+    confirmations: dsConfirmations(item, ["thu", "rep"]),
+    observedAt,
+    expiresAt: Math.min(observedAt + ttl, now + 7 * 24 * 3600 * 1000),
+    typeCode: 600,
+  };
+  const direction = dsDirection(item);
+  if (direction !== null) out.direction = direction;
+  return out;
+}
+
+function dedupeDriveSmarter(list) {
+  const out = [];
+  const seenIds = new Set();
+  for (const a of list) {
+    if (seenIds.has(a.id)) continue;
+    const dup = out.some((b) => b.type === a.type && haversineMi(a.lat, a.lon, b.lat, b.lon) * 1609.344 <= 150);
+    if (dup) continue;
+    seenIds.add(a.id);
+    out.push(a);
+  }
+  return out;
+}
+
+function driveSmarterToApi(a) {
+  const out = {
+    id: a.id,
+    sourceAlertId: a.sourceAlertId,
+    kind: a.type,
+    type: a.type,
+    cls: a.type === "police" ? "POLICE" : a.type === "laser" ? "LASER" : "RADAR",
+    sub: a.subtype,
+    subtype: a.subtype,
+    lat: a.lat,
+    lon: a.lon,
+    t: a.observedAt,
+    observedAt: a.observedAt,
+    thumbs: a.confirmations,
+    confidence: a.confidence,
+    confirmations: a.confirmations,
+    expiresAt: a.expiresAt,
+    src: "drivesmarter",
+  };
+  if (a.direction !== undefined && a.direction !== null) {
+    out.direction = a.direction;
+    out.bearing = Math.round(a.direction);
+  }
+  return out;
+}
+
+function resetDriveSmarterAuth() {
+  DS_AUTH.fingerprint = "";
+  DS_AUTH.token = "";
+  DS_AUTH.refreshToken = "";
+  DS_AUTH.email = "";
+  DS_AUTH.renewPromise = null;
+}
+
+async function fetchDriveSmarterAlerts(lat, lon, env) {
+  const cfg = driveSmarterConfig(env || {});
+  if (!cfg.configured) {
+    throw new DriveSmarterError("DriveSmarter is not configured", "drivesmarter_not_configured");
+  }
+  if (!cfg.enabled) {
+    throw new DriveSmarterError("DriveSmarter is disabled", "drivesmarter_disabled");
+  }
+  dsSyncConfig(cfg);
+
+  const email = (cfg.email || jwtEmail(cfg.envJwt || DS_AUTH.token) || "").toLowerCase();
+  const userId = cfg.userId || email;
+  const aid = cfg.aid || (email ? md5Hex(email) : "");
+
+  const alertsUrl = new URL(DRIVESMARTER_ALERTS_BASE + "/alerts");
+  alertsUrl.searchParams.set("lat", lat.toFixed(6));
+  alertsUrl.searchParams.set("lon", lon.toFixed(6));
+  alertsUrl.searchParams.set("aid", aid);
+  alertsUrl.searchParams.set("get_0_rep", "1");
+  alertsUrl.searchParams.set("rad", String(cfg.rad));
+  alertsUrl.searchParams.set("deviceName", cfg.deviceName);
+
+  const scoutsUrl = new URL(DRIVESMARTER_ALERTS_BASE + "/scouts");
+  scoutsUrl.searchParams.set("user_id", userId);
+  scoutsUrl.searchParams.set("app_id", aid);
+  scoutsUrl.searchParams.set("lat", lat.toFixed(6));
+  scoutsUrl.searchParams.set("lon", lon.toFixed(6));
+  scoutsUrl.searchParams.set("rad", String(cfg.rad));
+  scoutsUrl.searchParams.set("deviceName", cfg.deviceName);
+
+  const [alertsData, scoutsData] = await dsGetBoth([alertsUrl.toString(), scoutsUrl.toString()], cfg);
+  const liveItems = dsItems(alertsData);
+  const scoutItems = dsItems(scoutsData);
+  if (!liveItems || !scoutItems) {
+    throw new DriveSmarterError("DriveSmarter returned an unexpected response", "upstream");
+  }
+
+  const now = Date.now();
+  const mapped = [];
+  for (const item of liveItems) {
+    const alert = mapDriveSmarterLive(item, now);
+    if (alert) mapped.push(alert);
+  }
+  for (const item of scoutItems) {
+    const alert = mapDriveSmarterScout(item, now);
+    if (alert) mapped.push(alert);
+  }
+
+  const deduped = dedupeDriveSmarter(mapped).filter((a) => haversineMi(lat, lon, a.lat, a.lon) <= RADIUS_MI + 0.01);
+  deduped.sort((a, b) => b.observedAt - a.observedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const trimmed = deduped.slice(0, MAX_ALERTS);
+  const out = {
+    alerts: trimmed.map(driveSmarterToApi),
+    total: deduped.length,
+    mode: "snapshot",
+    source: "drive-smarter",
+    sourceLabel: "Drive Smarter community",
+    radiusMi: RADIUS_MI,
+    center: { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 },
+  };
+  if (trimmed.length < deduped.length) out.dropped = deduped.length - trimmed.length;
+  return out;
+}
+
 async function handleApi(request, env) {
   const url = new URL(request.url);
   let lat;
@@ -1424,7 +1990,7 @@ async function handleApi(request, env) {
     return json({ ok: false, error: "method_not_allowed" }, 405);
   }
 
-  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps" && src !== "leoflights") {
+  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps" && src !== "leoflights" && src !== "drivesmarter") {
     return json({ ok: false, error: "bad_source" }, 400);
   }
   const hasPos = url.searchParams.get("lat") !== null || request.method === "POST";
@@ -1437,6 +2003,7 @@ async function handleApi(request, env) {
     const data = src === "gmaps" ? await fetchGoogleTraffic(lat, lon)
       : src === "applemaps" ? await fetchAppleTraffic(lat, lon)
       : src === "leoflights" ? await fetchFlightAlerts(lat, lon)
+      : src === "drivesmarter" ? await fetchDriveSmarterAlerts(lat, lon, env)
       : await fetchWaze(lat, lon, src, env);
     return json({
       ok: true,
@@ -1448,14 +2015,19 @@ async function handleApi(request, env) {
     });
   } catch (e) {
     const message = String((e && e.message) || e).slice(0, 200);
+    const code = e && typeof e.code === "string" ? e.code : "";
     const quota = e instanceof QuotaExceeded || /quota/i.test(message);
+    const known = code === "drivesmarter_not_configured" || code === "drivesmarter_disabled"
+      || code === "drivesmarter_auth" || code === "timeout";
+    const error = known ? code : quota ? "quota" : "upstream";
+    const status = quota ? 429 : code === "drivesmarter_not_configured" || code === "drivesmarter_disabled" ? 503 : 502;
     return json({
       ok: false,
       src,
-      error: quota ? "quota" : "upstream",
+      error,
       message,
       tookMs: Date.now() - started,
-    }, quota ? 429 : 502);
+    }, status);
   }
 }
 
@@ -1491,6 +2063,9 @@ export {
   fetchGoogleTraffic,
   fetchAppleTraffic,
   fetchFlightAlerts,
+  fetchDriveSmarterAlerts,
+  resetDriveSmarterAuth,
+  md5Hex,
   googleTrafficTiles,
   decodeTrafficTilePng,
   trafficColorClass,

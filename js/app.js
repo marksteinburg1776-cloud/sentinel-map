@@ -16,7 +16,7 @@
   const REFRESH_MS = 30000;
   const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
-  const SOURCES = ["trafficjson", "wzsabre"];
+  const SOURCES = ["trafficjson", "wzsabre", "drivesmarter"];
 
   const TYPE_LABEL = {
     POLICE_VISIBLE: "Police visible",
@@ -57,10 +57,30 @@
   const SRC_LABEL = {
     trafficjson: "wzTesla",
     wzsabre: "wzSabre",
+    drivesmarter: "DriveSmarter",
     gmaps: "gMaps",
     applemaps: "Apple",
     leoflights: "LEO flights",
     excam: "ExCam",
+  };
+
+  const DS_BAND_LABEL = {
+    X_BAND: "X band",
+    KU_BAND: "Ku band",
+    K_BAND: "K band",
+    KA_BAND: "Ka band",
+    POP: "POP",
+    LASER: "Laser",
+    STRELKA: "Strelka",
+    MULTA_CD: "Multa CD",
+    MULTA_CT: "Multa CT",
+    GATSO: "Gatso",
+    GATSO_RT4: "Gatso RT4",
+    MESTA_210C: "Mesta 210C",
+    MESTA_FUSION: "Mesta Fusion",
+    DAHUA: "Dahua",
+    ACUSENSUS: "Acusensus",
+    HALO2: "Halo 2",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -114,6 +134,7 @@
   let alertedPolice = new Set();
   let alertedFlights = new Set();
   let alertedTraffic = new Set();
+  let alertedEnforcement = new Set();
   let audioCtx = null;
   let activeController = null;
   let activeRequest = 0;
@@ -151,12 +172,17 @@
     return d + " d ago";
   }
 
+  const bandLabel = (a) => (a.sub ? DS_BAND_LABEL[a.sub] || String(a.sub) : "");
+  const notExpired = (a) => !(a && a.expiresAt && a.expiresAt <= Date.now());
+
   const titleFor = (a) => {
     if (a.kind === "flight") {
       const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
       return "Suspicious aircraft" + (name ? " · " + name : "");
     }
     if (a.kind === "police") return TYPE_LABEL[a.sub] || "Police reported";
+    if (a.kind === "radar") return "Radar alert" + (a.sub ? " - " + bandLabel(a) : "");
+    if (a.kind === "laser") return "Laser alert";
     if (a.kind === "camera") return "Mobile camera";
     return TYPE_LABEL[a.sub] || (a.cls === "ROAD_CLOSED" ? "Road closed" : "Traffic incident");
   };
@@ -723,6 +749,9 @@
       case "timeout": return "request timed out";
       case "bad_source": return "unknown source";
       case "bad_position": return "bad location";
+      case "drivesmarter_not_configured": return "DriveSmarter not configured";
+      case "drivesmarter_disabled": return "DriveSmarter disabled";
+      case "drivesmarter_auth": return "DriveSmarter sign-in failed";
       case "upstream": {
         const m = String(message || "").trim();
         return m && m !== "upstream" ? "upstream error (" + m.slice(0, 90) + ")" : "upstream error";
@@ -871,7 +900,18 @@
 
   function policeItems() {
     if (!S.feed) return [];
-    return S.feed.alerts.filter((a) => a.kind === "police");
+    return S.feed.alerts.filter((a) => a.kind === "police" && notExpired(a));
+  }
+
+  function driveSmarterItems() {
+    if (!S.feed) return [];
+    const seen = new Map();
+    for (const a of S.feed.alerts) {
+      if (a.kind !== "radar" && a.kind !== "laser") continue;
+      if (!notExpired(a) || seen.has(a.id)) continue;
+      seen.set(a.id, a);
+    }
+    return Array.from(seen.values());
   }
 
   function trafficItems() {
@@ -908,6 +948,7 @@
   }
 
   function itemSource(a) {
+    if (a.src === "drivesmarter") return "Drive Smarter community";
     return SRC_LABEL[a.src] || SRC_LABEL[S.source] || "Waze";
   }
 
@@ -916,16 +957,23 @@
     traffic: '<svg viewBox="0 0 24 24"><path d="M12 3l10 18H2z" fill="currentColor"/><path d="M12 9v5" stroke="#161008" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="#161008"/></svg>',
     camera: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="12" height="10" rx="2" fill="currentColor"/><path d="M15 10l6-3v10l-6-3z" fill="currentColor"/></svg>',
     flight: '<svg viewBox="0 0 24 24"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z" fill="currentColor"/></svg>',
+    radar: '<svg viewBox="0 0 24 24"><path d="M12 4a8 8 0 108 8h-2a6 6 0 11-6-6z" fill="currentColor"/><path d="M12 8a4 4 0 104 4h-2a2 2 0 11-2-2z" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>',
+    laser: '<svg viewBox="0 0 24 24"><path d="M13 2L4 14h6l-1 8 9-12h-6z" fill="currentColor"/></svg>',
   };
 
   function pinFor(a) {
-    let cls = a.kind === "flight" ? "flight" : a.kind === "police" ? "police" : a.kind === "traffic" ? "traffic" : "cam";
+    let cls = a.kind === "flight" ? "flight"
+      : a.kind === "police" ? "police"
+      : a.kind === "radar" ? "radar"
+      : a.kind === "laser" ? "laser"
+      : a.kind === "traffic" ? "traffic"
+      : "cam";
     if (a.sub === "POLICE_HIDING") cls += " hiding";
     if (a.sub === "POLICE_WITH_MOBILE_CAMERA") cls += " mobile";
     if (a.sub === "ACCIDENT_MAJOR" || a.sub === "ROAD_CLOSED_EVENT") cls += " major";
     return L.divIcon({
       className: "",
-      html: '<div class="pin ' + cls + '">' + PIN_SVG[a.kind] + "</div>",
+      html: '<div class="pin ' + cls + '">' + (PIN_SVG[a.kind] || PIN_SVG.camera) + "</div>",
       iconSize: [30, 30],
       iconAnchor: [15, 15],
       popupAnchor: [0, -16],
@@ -935,10 +983,18 @@
   function alertItems() {
     const list = [];
     list.push(...flightItems());
-    if (S.layers.police) list.push(...policeItems());
+    if (S.layers.police) list.push(...policeItems(), ...driveSmarterItems());
     if (S.layers.traffic) list.push(...trafficItems());
     list.push(...wazeCameraItems());
     return list;
+  }
+
+  function kindRank(a) {
+    if (a.kind === "flight") return 0;
+    if (a.kind === "police") return 1;
+    if (a.kind === "radar" || a.kind === "laser") return 2;
+    if (a.kind === "traffic") return 3;
+    return 4;
   }
 
   const MARKER_LIMIT = 340;
@@ -951,7 +1007,7 @@
 
     const bounds = map.getBounds().pad(0.2);
     const center = map.getCenter();
-    const prio = (a) => (a.kind === "flight" ? 0 : a.kind === "police" ? 1 : a.kind === "traffic" ? 2 : 3);
+    const prio = kindRank;
     const cands = alertItems().filter((a) => {
       if (!bounds.contains([a.lat, a.lon])) return false;
       if (!S.pos || a.kind === "flight") return true;
@@ -977,7 +1033,7 @@
   function runCollision() {
     if (!map || !alertMarkers.length) return;
     const bounds = map.getBounds().pad(0.05);
-    const priority = (a) => (a.kind === "flight" ? 0 : a.kind === "police" ? 1 : a.kind === "traffic" ? 2 : 3);
+    const priority = kindRank;
     const visible = alertMarkers
       .filter((m) => bounds.contains(m.getLatLng()))
       .sort((a, b) => priority(a._item) - priority(b._item));
@@ -1014,8 +1070,19 @@
         (extra.length ? "<br>" + extra.join(" · ") : "") +
         "<br><small>seen " + ageText(a.t) + "</small></div>";
     } else {
+      const extra = [];
+      if (a.kind === "radar" || a.kind === "laser") {
+        if (a.sub && a.sub !== "LASER") extra.push(esc(bandLabel(a)));
+      }
+      if (a.confidence != null) extra.push("Confidence " + Math.round(Number(a.confidence) || 0) + "%");
+      if (a.confirmations != null) {
+        const n = Math.round(Number(a.confirmations) || 0);
+        extra.push(n + (n === 1 ? " confirmation" : " confirmations"));
+      }
+      if (a.direction != null) extra.push("Heading " + Math.round(Number(a.direction)) + "°");
       html = '<div class="popup"><b>' + esc(titleFor(a)) + "</b><br>" +
         esc(itemSource(a)) + (dist != null ? " · " + (dist / 1.609344).toFixed(1) + " mi" : "") +
+        (extra.length ? "<br>" + extra.join(" · ") : "") +
         (a.street ? "<br>" + esc(a.street + (a.city ? ", " + a.city : "")) : "") +
         "<br><small>" + ageText(a.t) + (a.thumbs ? " · 👍 " + a.thumbs : "") + "</small></div>";
     }
@@ -1137,7 +1204,7 @@
     const nowIn = new Set();
     const items = [];
     items.push(...flightItems());
-    if (S.layers.police) items.push(...policeItems());
+    if (S.layers.police) items.push(...policeItems(), ...driveSmarterItems());
     if (S.layers.traffic) items.push(...trafficItems());
 
     const inAlertRange = (a) => {
@@ -1153,9 +1220,8 @@
     const nearby = items
       .filter(inAlertRange)
       .sort((a, b) => {
-        const rank = (x) => (x.kind === "flight" ? 0 : x.kind === "police" ? 1 : 2);
-        const pa = rank(a);
-        const pb = rank(b);
+        const pa = kindRank(a);
+        const pb = kindRank(b);
         if (pa !== pb) return pa - pb;
         return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) - hav(S.pos.lat, S.pos.lon, b.lat, b.lon);
       });
@@ -1167,7 +1233,7 @@
     for (const a of nearby) {
       if (a.kind === "flight" && flightCount < 4) { shown.push(a); flightCount++; }
       else if (a.kind === "police" && policeCount < 8) { shown.push(a); policeCount++; }
-      else if (a.kind === "traffic" && trafficCount < 5) { shown.push(a); trafficCount++; }
+      else if ((a.kind === "traffic" || a.kind === "radar" || a.kind === "laser") && trafficCount < 5) { shown.push(a); trafficCount++; }
     }
 
     for (const a of shown) {
@@ -1194,11 +1260,25 @@
         el.querySelector(".street").textContent = "· Road Proximity " +
           Math.round(Number(a.roadProximity) || 0) + "%" +
           (a.operator ? " · " + a.operator : "") + (a.highway ? " · " + a.highway : "");
+      } else if (a.kind === "radar" || a.kind === "laser") {
+        el.querySelector(".pill-title").textContent = titleFor(a);
+        const conf = Math.round(Number(a.confidence) || 0);
+        el.querySelector(".thumbs").innerHTML = "<strong>Confidence " + conf + "%</strong>";
+        const bits = [];
+        const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+        bits.push(n + (n === 1 ? " confirmation" : " confirmations"));
+        if (a.direction != null) bits.push("Heading " + Math.round(Number(a.direction)) + "°");
+        el.querySelector(".street").textContent = "· " + bits.join(" · ");
       } else {
         el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
           (a.sub && a.kind === "traffic" && TYPE_LABEL[a.sub] && a.cls !== "JAM" ? "" : "");
         const meta = el.querySelector(".thumbs");
-        meta.textContent = a.thumbs ? "👍 " + a.thumbs : "No votes yet";
+        if (a.src === "drivesmarter") {
+          const conf = a.confidence != null ? Math.round(Number(a.confidence)) + "% confidence" : "";
+          meta.textContent = conf + (conf && a.thumbs ? " · " : "") + (a.thumbs ? "👍 " + a.thumbs : "");
+        } else {
+          meta.textContent = a.thumbs ? "👍 " + a.thumbs : "No votes yet";
+        }
         const street = el.querySelector(".street");
         street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
       }
@@ -1219,6 +1299,7 @@
       announcePolice(shown);
       announceFlights(shown);
       announceTraffic(shown);
+      announceDriveSmarter(shown);
     }
     lastPills = nowIn;
   }
@@ -1317,6 +1398,40 @@
     }
   }
 
+  function driveSmarterSpeech(a, distMi) {
+    const kind = a.kind === "laser" ? "Laser alert" : "Radar alert";
+    const band = a.kind === "radar" && a.sub ? bandLabel(a) : "";
+    const pct = Math.max(0, Math.round(Number(a.confidence) || 0));
+    const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+    return kind + (band ? ", " + band : "") + ", " + distMi.toFixed(1) + " miles ahead, " +
+      pct + "% confidence, " + n + (n === 1 ? " confirmation." : " confirmations.");
+  }
+
+  function announceDriveSmarter(shown) {
+    if (!S.pos) return;
+    const fresh = [];
+    for (const a of shown) {
+      if (a.kind !== "radar" && a.kind !== "laser") continue;
+      const key = pillKey(a);
+      if (alertedEnforcement.has(key)) continue;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      if (dist > OTHER_ALERT_MI) continue;
+      alertedEnforcement.add(key);
+      fresh.push({ a, dist });
+    }
+    if (!fresh.length) return;
+    fresh.sort((x, y) => x.dist - y.dist);
+    if (S.sound) chime();
+    if (S.voice && "speechSynthesis" in window) {
+      try {
+        const text = fresh.map((f) => driveSmarterSpeech(f.a, f.dist)).join(" ");
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = 1.02;
+        speechSynthesis.speak(u);
+      } catch (e) {  }
+    }
+  }
+
   function chime() {
     try {
       if (!audioCtx) {
@@ -1348,7 +1463,7 @@
       $("countCams").textContent = "0";
       return;
     }
-    $("countPolice").textContent = policeItems().length;
+    $("countPolice").textContent = policeItems().length + driveSmarterItems().length;
     $("countTraffic").textContent = trafficItems().length;
     let cams = 0;
     if (S.cams && S.cams.cams) {
@@ -1439,6 +1554,7 @@
     S.lastFetchStart = 0;
     alertedPolice.clear();
     alertedTraffic.clear();
+    alertedEnforcement.clear();
     lastPills = new Set();
     updateSourceUI();
     rebuildAll();
@@ -1553,7 +1669,7 @@
           map.setView([c[0], c[1]], Math.max(map.getZoom(), 16));
           return;
         }
-        const items = kind === "police" ? policeItems() : trafficItems();
+        const items = kind === "police" ? policeItems().concat(driveSmarterItems()) : trafficItems();
         if (!items.length) {
           toast(kind === "police" ? "None." : "None.");
           return;

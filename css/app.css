@@ -193,6 +193,8 @@ button { font-family: inherit; }
 .pill.cam::before { background: var(--speed); }
 .pill.police::before { background: var(--police); }
 .pill.flight::before { background: #a855f7; }
+.pill.radar::before { background: #0e7490; }
+.pill.laser::before { background: #be123c; }
 .pill.out { animation: pill-out 0.18s ease-in forwards; }
 @keyframes pill-in { from { opacity: 0; transform: translateX(16px) scale(0.98); } }
 @keyframes pill-out { to { opacity: 0; transform: translateX(20px) scale(0.98); } }
@@ -208,6 +210,8 @@ button { font-family: inherit; }
 }
 .pill.traffic .pill-arrow { background: rgba(245, 158, 11, 0.12); color: var(--traffic); }
 .pill.flight .pill-arrow { background: rgba(168, 85, 247, 0.14); color: #c084fc; }
+.pill.radar .pill-arrow { background: rgba(14, 116, 144, 0.22); color: #22d3ee; }
+.pill.laser .pill-arrow { background: rgba(190, 18, 60, 0.2); color: #fb7185; }
 .pill-arrow svg { width: 20px; height: 20px; transition: transform 0.25s ease; }
 
 .pill-body { min-width: 0; flex: 1; }
@@ -226,6 +230,8 @@ button { font-family: inherit; }
 .pill.traffic .badge { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245, 158, 11, 0.28); }
 .pill.cam .badge { background: rgba(251, 191, 36, 0.14); color: #fde68a; border-color: rgba(251, 191, 36, 0.28); }
 .pill.flight .badge { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.3); }
+.pill.radar .badge { background: rgba(14, 116, 144, 0.24); color: #67e8f9; border-color: rgba(34, 211, 238, 0.3); }
+.pill.laser .badge { background: rgba(190, 18, 60, 0.22); color: #fda4af; border-color: rgba(251, 113, 133, 0.3); }
 .age { font-size: 12px; color: var(--muted); }
 .agency { font-size: 12px; color: var(--muted); }
 
@@ -397,6 +403,9 @@ body.has-banner .source-status { bottom: 84px; }
 .note code { color: #b8d4ef; background: rgba(148, 180, 214, 0.1); padding: 1px 4px; border-radius: 4px; }
 
 .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#sourceSeg { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#sourceSeg button { padding: 11px 8px; }
+#sourceSeg button b { font-size: 12.5px; white-space: nowrap; }
 .seg.small { grid-template-columns: repeat(2, 1fr); }
 .seg button {
   padding: 12px 12px;
@@ -517,6 +526,8 @@ body.has-banner .source-status { bottom: 84px; }
 .pin.traffic.major { background: #dc2626; }
 .pin.cam { background: #b7791f; }
 .pin.flight { background: #7c3aed; }
+.pin.radar { background: #0e7490; }
+.pin.laser { background: #be123c; }
 .pin.cam.red { background: #dc2626; }
 .pin.cam.speed { background: #d69e2e; }
 .pin.pulse::after {
