@@ -1640,8 +1640,6 @@ async function dsLogin(cfg) {
   const data = await dsAuthPost("/v0/user/login", {
     email: cfg.email,
     password: cfg.password,
-    fcmToken: "",
-    deviceType: 1,
   });
   const info = dsExtractAuth(data);
   if (!info || !info.token) {
@@ -1731,7 +1729,7 @@ async function dsRawGet(url, token) {
 async function dsGetBoth(urls, cfg) {
   let token = await dsEnsureToken(cfg);
   let results = await Promise.all(urls.map((u) => dsRawGet(u, token)));
-  if (results.some((r) => r.res.status === 401)) {
+  if (results.some((r) => r.res.status === 401 || r.res.status === 403)) {
     const renewed = await dsRenewOnce(cfg);
     if (!renewed) throw new DriveSmarterError("DriveSmarter authorization failed (HTTP 401)", "drivesmarter_auth");
     token = DS_AUTH.token;
