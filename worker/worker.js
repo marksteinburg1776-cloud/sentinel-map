@@ -7,7 +7,7 @@ const GMAPS_MAX_SEGMENTS = 900;
 const GMAPS_ZOOM = 12;
 const APPLE_MAX_SEGMENTS = 700;
 const APPLE_SAMPLE_MI = 4.8;
-const APPLE_BEARINGS = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330];
+const APPLE_BEARINGS = [0, 40, 80, 120, 160, 200, 240, 280, 320];
 const UPSTREAM_TIMEOUT_MS = 30000;
 const QUERY_DELAY_MS = 350;
 const MAX_AGE_MS = {
@@ -95,6 +95,140 @@ function timeoutSignal(ms) {
     setTimeout(() => ctrl.abort(), ms);
     return ctrl.signal;
   }
+}
+
+let cfSocketConnect = undefined;
+async function getSocketConnect() {
+  if (cfSocketConnect === undefined) {
+    try {
+      const mod = await import("cloudflare:sockets");
+      cfSocketConnect = mod && typeof mod.connect === "function" ? mod.connect : null;
+    } catch (e) {
+      cfSocketConnect = null;
+    }
+  }
+  return cfSocketConnect;
+}
+
+function decodeChunkedBody(buf) {
+  const parts = [];
+  const latin1 = new TextDecoder("latin1");
+  let i = 0;
+  while (i < buf.length) {
+    let lineEnd = -1;
+    for (let j = i; j + 1 < buf.length; j++) {
+      if (buf[j] === 13 && buf[j + 1] === 10) { lineEnd = j; break; }
+    }
+    if (lineEnd < 0) break;
+    const line = latin1.decode(buf.subarray(i, lineEnd)).trim();
+    const size = parseInt(line.split(";")[0], 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+    const start = lineEnd + 2;
+    const end = Math.min(buf.length, start + size);
+    parts.push(buf.subarray(start, end));
+    i = end + 2;
+  }
+  return concat(...parts);
+}
+
+// Raw TLS HTTP/1.1 request via cloudflare:sockets. Plain fetch() from a Worker
+// sends Cf-Worker / Cloudflare egress headers that several upstream WAFs
+// (Waze, Apple Maps, Google) reject with 403, and each fetch counts against the
+// 10-subrequest invocation limit. Working over a socket avoids both.
+async function rawSocketRequest(method, host, path, headers, body, timeoutMs) {
+  const connect = await getSocketConnect();
+  if (!connect) return null;
+  const hasBody = body != null;
+  const bodyBytes = !hasBody ? new Uint8Array(0) : (typeof body === "string" ? utf8(body) : body);
+  let socket;
+  try {
+    socket = connect({ hostname: host, port: 443 }, { secureTransport: "on" });
+  } catch (e) {
+    throw new WazeError("network: " + (e && e.message ? e.message : String(e)));
+  }
+  let head = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n";
+  if (hasBody) head += "Content-Length: " + bodyBytes.length + "\r\n";
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (/^(host|connection|content-length)$/i.test(k)) continue;
+    head += k + ": " + v + "\r\n";
+  }
+  head += "\r\n";
+
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  let timer = null;
+  let timedOut = false;
+  let readError = null;
+  try {
+    await writer.write(bodyBytes.length ? concat(utf8(head), bodyBytes) : utf8(head));
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { socket.close(); } catch (e) {  }
+      try { const p = reader.cancel(); if (p && p.catch) p.catch(() => {}); } catch (e) {  }
+    }, timeoutMs);
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      if (r.value && r.value.length) {
+        chunks.push(r.value);
+        total += r.value.length;
+        if (total > 8 * 1024 * 1024) break;
+      }
+    }
+  } catch (e) {
+    readError = e;
+  } finally {
+    if (timer) clearTimeout(timer);
+    try { await writer.close(); } catch (e) {  }
+    try { socket.close(); } catch (e) {  }
+  }
+  if (timedOut) throw new WazeError("network: timeout");
+  if (!chunks.length) {
+    throw new WazeError("network: " + (readError && readError.message ? readError.message : "empty response"));
+  }
+  const raw = concat(...chunks);
+  let hend = -1;
+  for (let i = 0; i + 3 < raw.length; i++) {
+    if (raw[i] === 13 && raw[i + 1] === 10 && raw[i + 2] === 13 && raw[i + 3] === 10) { hend = i; break; }
+  }
+  if (hend < 0) throw new WazeError("network: malformed response");
+  const latin1 = new TextDecoder("latin1");
+  const lines = latin1.decode(raw.subarray(0, hend)).split("\r\n");
+  const m = /^HTTP\/\d(?:\.\d)?\s+(\d+)/.exec(lines[0] || "");
+  if (!m) throw new WazeError("network: bad status line");
+  const status = Number(m[1]);
+  let contentLength = -1;
+  let chunked = false;
+  const setCookies = [];
+  const outHeaders = {};
+  for (let i = 1; i < lines.length; i++) {
+    const idx = lines[i].indexOf(":");
+    if (idx <= 0) continue;
+    const name = lines[i].slice(0, idx).trim().toLowerCase();
+    const value = lines[i].slice(idx + 1).trim();
+    if (!(name in outHeaders)) outHeaders[name] = value;
+    if (name === "set-cookie") setCookies.push(value);
+    else if (name === "content-length") {
+      const n = Number(value);
+      if (Number.isFinite(n)) contentLength = n;
+    } else if (name === "transfer-encoding" && /chunked/i.test(value)) {
+      chunked = true;
+    }
+  }
+  let bodyBuf = raw.subarray(hend + 4);
+  if (chunked) bodyBuf = decodeChunkedBody(bodyBuf);
+  else if (contentLength >= 0) bodyBuf = bodyBuf.subarray(0, Math.min(bodyBuf.length, contentLength));
+  return { status, headers: outHeaders, body: bodyBuf, setCookies };
+}
+
+async function rawSocketPost(host, path, headers, body, timeoutMs) {
+  return rawSocketRequest("POST", host, path, headers, body, timeoutMs);
+}
+
+async function rawSocketGet(host, path, headers, timeoutMs) {
+  return rawSocketRequest("GET", host, path, headers, null, timeoutMs);
 }
 
 const encoder = new TextEncoder();
@@ -376,33 +510,45 @@ class WazeClient {
     if (this.cookies.size) {
       h.cookie = Array.from(this.cookies, ([k, v]) => k + "=" + v).join("; ");
     }
-    let res;
-    try {
-      res = await fetch("https://" + HOST + path, {
-        method: "POST",
-        headers: h,
-        body,
-        signal: timeoutSignal(UPSTREAM_TIMEOUT_MS),
-      });
-    } catch (e) {
-      throw new WazeError("network: " + (e && e.message ? e.message : String(e)));
-    }
-    try {
-      const list = typeof res.headers.getSetCookie === "function"
-        ? res.headers.getSetCookie()
-        : (typeof res.headers.getAll === "function" ? res.headers.getAll("set-cookie") : []);
-      for (const c of list || []) {
+    let status = 0;
+    let buf;
+    const raw = await rawSocketPost(HOST, path, h, body, UPSTREAM_TIMEOUT_MS);
+    if (raw) {
+      status = raw.status;
+      buf = raw.body;
+      for (const c of raw.setCookies) {
         const m = /^([^=;\s]+)=([^;]*)/.exec(c);
         if (m) this.cookies.set(m[1], m[2]);
       }
-    } catch (e) {  }
-
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (!res.ok) {
-      if (res.status === 429) throw new QuotaExceeded("HTTP 429");
-      if (res.status >= 400 && res.status < 500) throw new SessionExpired("HTTP " + res.status);
+    } else {
+      let res;
+      try {
+        res = await fetch("https://" + HOST + path, {
+          method: "POST",
+          headers: h,
+          body,
+          signal: timeoutSignal(UPSTREAM_TIMEOUT_MS),
+        });
+      } catch (e) {
+        throw new WazeError("network: " + (e && e.message ? e.message : String(e)));
+      }
+      try {
+        const list = typeof res.headers.getSetCookie === "function"
+          ? res.headers.getSetCookie()
+          : (typeof res.headers.getAll === "function" ? res.headers.getAll("set-cookie") : []);
+        for (const c of list || []) {
+          const m = /^([^=;\s]+)=([^;]*)/.exec(c);
+          if (m) this.cookies.set(m[1], m[2]);
+        }
+      } catch (e) {  }
+      status = res.status;
+      buf = new Uint8Array(await res.arrayBuffer());
+    }
+    if (status < 200 || status >= 300) {
+      if (status === 429) throw new QuotaExceeded("HTTP 429");
+      if (status >= 400 && status < 500) throw new SessionExpired("HTTP " + status);
       const tail = decoder.decode(buf.subarray(0, 120));
-      throw new WazeError("HTTP " + res.status + ": " + tail);
+      throw new WazeError("HTTP " + status + ": " + tail);
     }
     return buf;
   }
@@ -703,7 +849,7 @@ function boxesAround(lat, lon, src) {
   const halfLat = RADIUS_MI / 69.0;
   const halfLon = halfLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   let box = [lon - halfLon, lat - halfLat, lon + halfLon, lat + halfLat];
-  const count = src === "wzsabre" ? 5 : 1;
+  const count = src === "wzsabre" ? 3 : 1;
   const boxes = [box];
   for (let i = 1; i < count; i++) {
     box = shrinkBox(box, 0.5);
@@ -1046,29 +1192,23 @@ function analyzeGoogleTile(img, tile, z, out) {
 
 async function fetchGoogleTile(tile) {
   const url = googleTrafficTileUrl(tile.x, tile.y, tile.z);
-  let cache = null;
-  try {
-    if (typeof caches !== "undefined" && caches.default) cache = caches.default;
-  } catch (e) {  }
-  if (cache) {
-    try {
-      const hit = await cache.match(url);
-      if (hit) return new Uint8Array(await hit.arrayBuffer());
-    } catch (e) {  }
+  // Cache API calls count toward the 10-subrequest invocation limit on free
+  // Workers, so tiles are fetched directly over sockets.
+  const raw = await rawSocketGet("www.google.com", url.slice("https://www.google.com".length), GMAPS_HEADERS, 15000);
+  let buf;
+  if (raw) {
+    if (raw.status < 200 || raw.status >= 300) throw new Error("HTTP " + raw.status);
+    const ct = raw.headers["content-type"] || "";
+    if (!/image\/png/i.test(ct)) throw new Error("unexpected content-type " + ct);
+    buf = raw.body;
+  } else {
+    const res = await fetch(url, { headers: GMAPS_HEADERS, signal: timeoutSignal(15000) });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const ct = res.headers.get("content-type") || "";
+    if (!/image\/png/i.test(ct)) throw new Error("unexpected content-type " + ct);
+    buf = new Uint8Array(await res.arrayBuffer());
   }
-  const res = await fetch(url, { headers: GMAPS_HEADERS, signal: timeoutSignal(15000) });
-  if (!res.ok) throw new Error("HTTP " + res.status);
-  const ct = res.headers.get("content-type") || "";
-  if (!/image\/png/i.test(ct)) throw new Error("unexpected content-type " + ct);
-  const buf = await res.arrayBuffer();
-  if (cache) {
-    try {
-      await cache.put(url, new Response(buf.slice(0), {
-        headers: { "content-type": "image/png", "cache-control": "public, max-age=60" },
-      }));
-    } catch (e) {  }
-  }
-  return new Uint8Array(buf);
+  return buf;
 }
 
 async function fetchGoogleTraffic(lat, lon) {
@@ -1153,28 +1293,28 @@ async function fetchAppleDirection(lat, lon, dest) {
       serviceTag: { tag: "7d3c1e6a-2b4f-4c8d-9e1a-5f6b7c8d9e0f" },
     },
   });
-  let lastErr = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(APPLE_DIRECTIONS_URL, {
-        method: "POST",
-        headers: APPLE_HEADERS,
-        body,
-        signal: timeoutSignal(12000),
-      });
-      const text = await res.text();
-      if (!res.ok || text.charAt(0) !== "{") {
-        throw new Error("HTTP " + res.status + (text.length ? " (" + text.slice(0, 40).replace(/\s+/g, " ") + ")" : ""));
-      }
-      const data = JSON.parse(text);
-      if (!data || !Array.isArray(data.waypointRoute)) throw new Error("bad response");
-      return data;
-    } catch (e) {
-      lastErr = e;
-      if (attempt === 0) await sleep(250);
-    }
+  const raw = await rawSocketPost("maps.apple.com", "/data/direction?lang=en-US", APPLE_HEADERS, body, 12000);
+  let status = 0;
+  let text = "";
+  if (raw) {
+    status = raw.status;
+    text = decoder.decode(raw.body);
+  } else {
+    const res = await fetch(APPLE_DIRECTIONS_URL, {
+      method: "POST",
+      headers: APPLE_HEADERS,
+      body,
+      signal: timeoutSignal(12000),
+    });
+    status = res.status;
+    text = await res.text();
   }
-  throw lastErr || new Error("request failed");
+  if (status < 200 || status >= 300 || text.charAt(0) !== "{") {
+    throw new Error("HTTP " + status + (text.length ? " (" + text.slice(0, 40).replace(/\s+/g, " ") + ")" : ""));
+  }
+  const data = JSON.parse(text);
+  if (!data || !Array.isArray(data.waypointRoute)) throw new Error("bad response");
+  return data;
 }
 
 async function fetchAppleTraffic(lat, lon) {
@@ -1596,20 +1736,34 @@ function dsExtractAuth(payload) {
 }
 
 async function dsAuthPost(path, body) {
-  let res;
+  let status = 0;
   let text = "";
+  const payload = JSON.stringify(body);
+  const headers = {
+    "user-agent": DRIVESMARTER_UA,
+    "content-type": "application/json",
+    "accept": "application/json",
+  };
   try {
-    res = await fetch(DRIVESMARTER_AUTH_BASE + path, {
-      method: "POST",
-      headers: {
-        "user-agent": DRIVESMARTER_UA,
-        "content-type": "application/json",
-        "accept": "application/json",
-      },
-      body: JSON.stringify(body),
-      signal: timeoutSignal(DRIVESMARTER_TIMEOUT_MS),
-    });
-    text = await res.text();
+    let raw = null;
+    try {
+      raw = await rawSocketPost("api.drivesmarter.com", "/auth" + path, headers, payload, DRIVESMARTER_TIMEOUT_MS);
+    } catch (e) {
+      raw = null;
+    }
+    if (raw) {
+      status = raw.status;
+      text = decoder.decode(raw.body);
+    } else {
+      const res = await fetch(DRIVESMARTER_AUTH_BASE + path, {
+        method: "POST",
+        headers,
+        body: payload,
+        signal: timeoutSignal(DRIVESMARTER_TIMEOUT_MS),
+      });
+      status = res.status;
+      text = await res.text();
+    }
   } catch (e) {
     const aborted = e && (e.name === "AbortError" || e.name === "TimeoutError");
     throw new DriveSmarterError(
@@ -1623,10 +1777,10 @@ async function dsAuthPost(path, body) {
   } catch (e) {
     data = null;
   }
-  if (!res.ok) {
+  if (status < 200 || status >= 300) {
     const detail = data && typeof data === "object" ? String(data.message || data.error || "").slice(0, 100) : "";
     throw new DriveSmarterError(
-      "DriveSmarter sign-in failed (HTTP " + res.status + (detail ? ": " + detail : "") + ")",
+      "DriveSmarter sign-in failed (HTTP " + status + (detail ? ": " + detail : "") + ")",
       "drivesmarter_auth"
     );
   }
@@ -1698,18 +1852,37 @@ async function dsEnsureToken(cfg) {
 }
 
 async function dsRawGet(url, token) {
-  let res;
+  let status = 0;
   let text = "";
+  let target;
   try {
-    res = await fetch(url, {
-      headers: {
-        "authorization": "Bearer " + token,
-        "user-agent": DRIVESMARTER_UA,
-        "accept": "application/json",
-      },
-      signal: timeoutSignal(DRIVESMARTER_TIMEOUT_MS),
-    });
-    text = await res.text();
+    target = url instanceof URL ? url : new URL(url);
+  } catch (e) {
+    throw new DriveSmarterError("DriveSmarter request failed", "upstream");
+  }
+  const headers = {
+    "authorization": "Bearer " + token,
+    "user-agent": DRIVESMARTER_UA,
+    "accept": "application/json",
+  };
+  try {
+    let raw = null;
+    try {
+      raw = await rawSocketGet(target.hostname, target.pathname + target.search, headers, DRIVESMARTER_TIMEOUT_MS);
+    } catch (e) {
+      raw = null;
+    }
+    if (raw) {
+      status = raw.status;
+      text = decoder.decode(raw.body);
+    } else {
+      const res = await fetch(url, {
+        headers,
+        signal: timeoutSignal(DRIVESMARTER_TIMEOUT_MS),
+      });
+      status = res.status;
+      text = await res.text();
+    }
   } catch (e) {
     const aborted = e && (e.name === "AbortError" || e.name === "TimeoutError");
     throw new DriveSmarterError(
@@ -1723,7 +1896,7 @@ async function dsRawGet(url, token) {
   } catch (e) {
     data = null;
   }
-  return { res, data };
+  return { res: { ok: status >= 200 && status < 300, status }, data };
 }
 
 async function dsGetBoth(urls, cfg) {

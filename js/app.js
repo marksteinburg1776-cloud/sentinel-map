@@ -16,7 +16,8 @@
   const REFRESH_MS = 30000;
   const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
-  const SOURCES = ["trafficjson", "wzsabre", "drivesmarter"];
+  const SOURCES = ["trafficjson", "wzsabre"];
+  const GATE_CODE = "5530";
 
   const TYPE_LABEL = {
     POLICE_VISIBLE: "Police visible",
@@ -98,6 +99,7 @@
 
     gmaps: { data: null, at: 0, error: null, fetching: false, center: null },
     apple: { data: null, at: 0, error: null, fetching: false, center: null },
+    ds: { data: null, at: 0, error: null, fetching: false, center: null },
 
     flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0 },
     cams: null,
@@ -114,6 +116,7 @@
       traffic: localStorage.getItem(STORE + "l.traffic") !== "0",
       speed: localStorage.getItem(STORE + "l.speed") !== "0",
       red: localStorage.getItem(STORE + "l.red") !== "0",
+      ds: localStorage.getItem(STORE + "l.ds") !== "0",
     },
     sound: localStorage.getItem(STORE + "sound") !== "0",
     voice: localStorage.getItem(STORE + "voice") === "1",
@@ -127,8 +130,12 @@
   let gmapsRequest = 0;
   let appleController = null;
   let appleRequest = 0;
+  let dsController = null;
+  let dsRequest = 0;
   let flightsController = null;
   let flightsRequest = 0;
+  let gpsWatchId = null;
+  let started = false;
   let pillEls = new Map();
   let lastPills = new Set();
   let alertedPolice = new Set();
@@ -333,7 +340,12 @@
     radiusCircle.setRadius(S.radiusMi * MI);
     if (!map.hasLayer(radiusCircle)) radiusCircle.addTo(map);
 
-    if (S.follow) map.panTo([lat, lon], { animate: true, duration: 0.5 });
+    if (S.follow) {
+      const cur = map.getCenter();
+      if (!cur || hav(cur.lat, cur.lng, lat, lon) > 0.003) {
+        map.panTo([lat, lon], { animate: true, duration: 0.5 });
+      }
+    }
 
     updateLocationCard();
     updatePills(true);
@@ -365,7 +377,7 @@
     if (!force) {
       if (!S.feed && S.lastFetchStart && now - S.lastFetchStart < REFRESH_MS - 2000) return;
       if (S.feedAt && moved < 0.75) return;
-      if (!S.lastFetchStart || now - S.lastFetchStart < 8000) return;
+      if (S.lastFetchStart && now - S.lastFetchStart < 8000) return;
     }
     clearTimeout(fetchDebounce);
     fetchDebounce = setTimeout(() => {
@@ -381,36 +393,50 @@
       $("locIcon").classList.add("manual");
       return;
     }
-    const labels = { gps: "GPS", manual: "Manual", saved: "Saved", url: "URL", demo: "Demo" };
+    const labels = { gps: "GPS", manual: "Manual", saved: "Saved", url: "URL", demo: "Demo", default: "Default" };
     $("locTitle").textContent = labels[S.pos.src] || "Location";
     const acc = S.pos.acc ? " · ±" + Math.round(S.pos.acc) + " m" : "";
     $("locSub").textContent = S.pos.lat.toFixed(4) + ", " + S.pos.lon.toFixed(4) + acc;
     $("locIcon").classList.toggle("manual", S.pos.src !== "gps");
   }
 
-  function startGPS() {
+  function startGPS(silent) {
     if (!navigator.geolocation) {
-      toast("No geolocation.");
+      if (!silent) toast("No geolocation.");
+      if (!S.pos && map) {
+        const c = map.getCenter();
+        setPosition(c.lat, c.lng, null, "default");
+      }
       return;
     }
-    toast("Locating…");
+    if (!silent) toast("Locating…");
     navigator.geolocation.getCurrentPosition(
       (p) => {
         S.follow = true;
         setPosition(p.coords.latitude, p.coords.longitude, p.coords.accuracy, "gps");
-        toast("GPS on.");
-        navigator.geolocation.watchPosition(
-          (q) => setPosition(q.coords.latitude, q.coords.longitude, q.coords.accuracy, "gps"),
-          () => {},
-          { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 }
-        );
+        if (!silent) toast("GPS on.");
+        if (gpsWatchId === null) {
+          gpsWatchId = navigator.geolocation.watchPosition(
+            (q) => {
+              S.follow = true;
+              setPosition(q.coords.latitude, q.coords.longitude, q.coords.accuracy, "gps");
+            },
+            () => {},
+            { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 }
+          );
+        }
       },
       (err) => {
         const msg = err.code === 1
           ? "Location denied."
           : "Location unavailable.";
+        if (S.pos) {
+          if (!silent) toast(msg, 5000);
+          return;
+        }
         toast(msg, 5000);
-        $("locSub").textContent = msg;
+        const c = map.getCenter();
+        setPosition(c.lat, c.lng, null, "default");
       },
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 12000 }
     );
@@ -450,6 +476,7 @@
 
     loadGmaps(center);
     loadApple(center);
+    loadDriveSmarter(center);
 
     loadFlights(center);
     if (S.fetching) return;
@@ -623,6 +650,63 @@
       if (reqId === appleRequest) {
         S.apple.fetching = false;
         appleController = null;
+        updateSourceStatus();
+      }
+    }
+  }
+
+  async function loadDriveSmarter(center) {
+    if (!WORKER_URL || !center) { updateSourceStatus(); return; }
+    const d = S.ds;
+    if (d.fetching) {
+      const cur = d.center;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      if (moved > 0.75) {
+        dsRequest++;
+        if (dsController) dsController.abort();
+        dsController = null;
+        d.fetching = false;
+      } else {
+        return;
+      }
+    }
+    const reqId = ++dsRequest;
+    d.center = center;
+    d.fetching = true;
+    d.error = null;
+    updateSourceStatus();
+    const ctrl = new AbortController();
+    dsController = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const res = await fetch(WORKER_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src: "drivesmarter" }),
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) {  }
+      if (reqId !== dsRequest) return;
+      if (!res.ok || !data || !data.ok || !Array.isArray(data.alerts)) {
+        throw new Error((data && (data.message || data.error)) || ("DriveSmarter backend returned HTTP " + res.status));
+      }
+      d.data = { alerts: data.alerts };
+      d.at = Date.now();
+      d.error = null;
+      rebuildAlerts();
+      updatePills(true);
+      updateCounts();
+    } catch (e) {
+      if (reqId !== dsRequest) return;
+      d.error = (e && e.message) || "network";
+      updateSourceStatus();
+    } finally {
+      clearTimeout(timeout);
+      if (reqId === dsRequest) {
+        d.fetching = false;
+        dsController = null;
         updateSourceStatus();
       }
     }
@@ -813,6 +897,28 @@
     return sourceChip(lvl, "Apple Maps", desc, "apple");
   }
 
+  function dsChip() {
+    const d = S.ds;
+    let lvl = "warn";
+    let desc = "waiting";
+    if (!WORKER_URL) {
+      lvl = "off"; desc = "not configured";
+    } else if (!S.pos) {
+      lvl = "warn"; desc = "waiting for location";
+    } else if (d.fetching) {
+      lvl = d.data ? "ok" : "warn";
+      desc = d.data ? "refreshing…" : "connecting…";
+    } else if (d.error) {
+      lvl = d.data && d.at ? "warn" : "off";
+      desc = d.data && d.at ? "error · retrying" : "unavailable";
+    } else if (d.data && d.at) {
+      const age = Math.max(0, Date.now() - d.at);
+      lvl = age < 90000 ? "ok" : "warn";
+      desc = "live · " + ageShort(age);
+    }
+    return sourceChip(lvl, SRC_LABEL.drivesmarter || "DriveSmarter", desc, "drivesmarter");
+  }
+
   function flightsChip() {
     const f = S.flights;
     let lvl = "warn";
@@ -861,6 +967,7 @@
     let html = sourceChip(lvl, srcName, desc, "alerts");
     html += gmapsChip();
     html += appleChip();
+    html += dsChip();
     html += flightsChip();
     if (S.layers.speed || S.layers.red) {
       if (S.cams && S.cams.cams) {
@@ -871,7 +978,7 @@
         html += sourceChip("warn", "ExCam", "loading…", "cameras");
       }
     }
-    box.innerHTML = html;
+    box.innerHTML = '<div class="status-box">' + html + "</div>";
   }
 
   function updateLive() {
@@ -904,9 +1011,9 @@
   }
 
   function driveSmarterItems() {
-    if (!S.feed) return [];
+    const alerts = S.ds && S.ds.data && Array.isArray(S.ds.data.alerts) ? S.ds.data.alerts : [];
     const seen = new Map();
-    for (const a of S.feed.alerts) {
+    for (const a of alerts) {
       if (a.kind !== "radar" && a.kind !== "laser") continue;
       if (!notExpired(a) || seen.has(a.id)) continue;
       seen.set(a.id, a);
@@ -983,7 +1090,8 @@
   function alertItems() {
     const list = [];
     list.push(...flightItems());
-    if (S.layers.police) list.push(...policeItems(), ...driveSmarterItems());
+    if (S.layers.police) list.push(...policeItems());
+    if (S.layers.ds) list.push(...driveSmarterItems());
     if (S.layers.traffic) list.push(...trafficItems());
     list.push(...wazeCameraItems());
     return list;
@@ -1003,7 +1111,6 @@
     if (!alertLayer || !map) return;
     alertLayer.clearLayers();
     alertMarkers = [];
-    if (!S.feed) { updateCounts(); return; }
 
     const bounds = map.getBounds().pad(0.2);
     const center = map.getCenter();
@@ -1204,7 +1311,8 @@
     const nowIn = new Set();
     const items = [];
     items.push(...flightItems());
-    if (S.layers.police) items.push(...policeItems(), ...driveSmarterItems());
+    if (S.layers.police) items.push(...policeItems());
+    if (S.layers.ds) items.push(...driveSmarterItems());
     if (S.layers.traffic) items.push(...trafficItems());
 
     const inAlertRange = (a) => {
@@ -1463,7 +1571,7 @@
       $("countCams").textContent = "0";
       return;
     }
-    $("countPolice").textContent = policeItems().length + driveSmarterItems().length;
+    $("countPolice").textContent = policeItems().length;
     $("countTraffic").textContent = trafficItems().length;
     let cams = 0;
     if (S.cams && S.cams.cams) {
@@ -1573,6 +1681,7 @@
     $("tgTraffic").checked = S.layers.traffic;
     $("tgSpeed").checked = S.layers.speed;
     $("tgRed").checked = S.layers.red;
+    $("tgDS").checked = S.layers.ds;
     $("tgSound").checked = S.sound;
     $("tgVoice").checked = S.voice;
     document.querySelectorAll("#radiusSeg button").forEach((b) => {
@@ -1599,6 +1708,7 @@
     rebuildAlerts();
     updatePills(true);
     updateCounts();
+    updateSourceStatus();
   }
 
   function setRadius(mi) {
@@ -1618,9 +1728,8 @@
         S.follow = true;
         map.setView([S.pos.lat, S.pos.lon], Math.max(map.getZoom(), 14), { animate: true });
         toast("Centered on your position.");
-      } else {
-        startGPS();
       }
+      startGPS(false);
     };
     $("btnSetLoc").onclick = () => {
       S.armSetLoc = !S.armSetLoc;
@@ -1656,6 +1765,7 @@
     $("tgTraffic").onchange = (e) => setLayer("traffic", e.target.checked);
     $("tgSpeed").onchange = (e) => setLayer("speed", e.target.checked);
     $("tgRed").onchange = (e) => setLayer("red", e.target.checked);
+    $("tgDS").onchange = (e) => setLayer("ds", e.target.checked);
     $("tgSound").onchange = (e) => { S.sound = e.target.checked; store("sound", S.sound); if (S.sound) chime(); };
     $("tgVoice").onchange = (e) => { S.voice = e.target.checked; store("voice", S.voice); };
 
@@ -1669,7 +1779,7 @@
           map.setView([c[0], c[1]], Math.max(map.getZoom(), 16));
           return;
         }
-        const items = kind === "police" ? policeItems().concat(driveSmarterItems()) : trafficItems();
+        const items = kind === "police" ? policeItems() : trafficItems();
         if (!items.length) {
           toast(kind === "police" ? "None." : "None.");
           return;
@@ -1700,6 +1810,8 @@
   }
 
   function start() {
+    if (started) return;
+    started = true;
     initMap();
     bindUI();
     updateLocationCard();
@@ -1718,12 +1830,8 @@
     updateLive();
     updateCoverageBanner();
 
-    if (!S.pos) {
-
-      startGPS();
-    } else {
-      loadFeed();
-    }
+    if (S.pos) loadFeed();
+    startGPS(true);
 
     setInterval(() => {
       if (S.pos) loadFeed();
@@ -1738,9 +1846,42 @@
     }, 5000);
   }
 
+  function boot() {
+    const gate = $("codeGate");
+    const input = $("codeInput");
+    const btn = $("codeBtn");
+    const err = $("codeErr");
+    if (!gate || !input || !btn) { start(); return; }
+    const tryUnlock = () => {
+      if (String(input.value || "").trim() === GATE_CODE) {
+        err.textContent = "";
+        gate.hidden = true;
+        start();
+        return;
+      }
+      err.textContent = "Incorrect code. Try again.";
+      input.value = "";
+      input.focus();
+      const card = gate.querySelector(".code-card");
+      if (card) {
+        card.classList.remove("shake");
+        void card.offsetWidth;
+        card.classList.add("shake");
+      }
+    };
+    input.addEventListener("input", () => {
+      input.value = input.value.replace(/\D/g, "").slice(0, 4);
+      err.textContent = "";
+      if (input.value.length === 4) tryUnlock();
+    });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") tryUnlock(); });
+    btn.addEventListener("click", tryUnlock);
+    input.focus();
+  }
+
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", start);
+    document.addEventListener("DOMContentLoaded", boot);
   } else {
-    start();
+    boot();
   }
 })();

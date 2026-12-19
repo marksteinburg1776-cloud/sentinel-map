@@ -15,6 +15,19 @@
 <body>
 <div id="map" aria-label="Map"></div>
 
+<div id="codeGate" class="code-gate" role="dialog" aria-modal="true" aria-label="Enter access code">
+  <div class="code-card">
+    <div class="code-icon" aria-hidden="true">
+      <svg viewBox="0 0 32 32"><path d="M16 3l10 5v8c0 6-4.4 10.8-10 13-5.6-2.2-10-7-10-13V8z" fill="currentColor"/><circle cx="16" cy="14" r="3.6" fill="#0b1118"/></svg>
+    </div>
+    <div class="code-title">Enter access code</div>
+    <div class="code-sub">Enter the 4-digit code to start the map.</div>
+    <input id="codeInput" class="code-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" placeholder="••••" aria-label="4-digit access code">
+    <button id="codeBtn" class="code-btn" type="button">Unlock</button>
+    <div id="codeErr" class="code-err" role="alert"></div>
+  </div>
+</div>
+
 <header class="topbar">
   <div class="brand">
     <div class="brand-mark" aria-hidden="true">
@@ -95,7 +108,6 @@
       <div class="seg" id="sourceSeg" role="radiogroup" aria-label="Source">
         <button type="button" data-src="trafficjson" role="radio"><b>wzTesla</b></button>
         <button type="button" data-src="wzsabre" role="radio"><b>wzSabre</b></button>
-        <button type="button" data-src="drivesmarter" role="radio"><b>DriveSmarter</b></button>
       </div>
     </div>
 
@@ -106,6 +118,7 @@
         <label class="toggle"><input type="checkbox" id="tgTraffic" checked><span class="dot traffic"></span>Traffic</label>
         <label class="toggle"><input type="checkbox" id="tgSpeed" checked><span class="dot speed"></span>Speed cameras</label>
         <label class="toggle"><input type="checkbox" id="tgRed" checked><span class="dot red"></span>Red-light cameras</label>
+        <label class="toggle"><input type="checkbox" id="tgDS" checked><span class="dot ds"></span>DriveSmarter (radar / laser)</label>
       </div>
     </div>
 

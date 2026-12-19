@@ -1,3 +1,3 @@
 window.SENTINEL_CONFIG = {
-  workerUrl: "https://sentinel-map.uttermost-reaction.workers.dev",
+  workerUrl: "https://sentinel-map.seed-sunday.workers.dev",
 };
