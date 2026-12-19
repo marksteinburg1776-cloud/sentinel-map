@@ -1317,6 +1317,46 @@ async function fetchAppleDirection(lat, lon, dest) {
   return data;
 }
 
+const APPLE_INCIDENT_TYPES = {
+  ACCIDENT: "APPLE_ACCIDENT",
+  HAZARD: "APPLE_HAZARD",
+  CONSTRUCTION: "APPLE_CONSTRUCTION",
+  LANE_CLOSURE: "APPLE_LANE_CLOSURE",
+  ROAD_CLOSURE: "APPLE_ROAD_CLOSURE",
+  AREA_INCIDENT: "APPLE_AREA_INCIDENT",
+};
+
+function appleIncidentAlert(inc, now) {
+  if (!inc || inc.shouldDisplayOnMap === false) return null;
+  const pos = inc.position || {};
+  const lat = Number(pos.lat);
+  const lon = Number(pos.lng);
+  if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180)) return null;
+  if (Math.abs(lat) < 0.001 && Math.abs(lon) < 0.001) return null;
+  const rawType = String(inc.type || "OTHER").toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+  const sub = APPLE_INCIDENT_TYPES[rawType] || "APPLE_" + rawType;
+  const start = Number(inc.startTime);
+  const t = start > 0 ? start : now;
+  const alertId = String(inc.incidentId || (rawType + ":" + lat.toFixed(5) + "," + lon.toFixed(5)));
+  const label = String(inc.info || inc.street || "").trim();
+  const cross = String(inc.crossStreet || "").trim();
+  const out = {
+    id: "ap-" + alertId,
+    kind: "traffic",
+    cls: sub,
+    sub,
+    lat: appleRound(lat),
+    lon: appleRound(lon),
+    t,
+    street: label || cross,
+    thumbs: Math.max(0, Number(inc.userReportsCount) || 0),
+    src: "applemaps",
+  };
+  const end = Number(inc.endTime);
+  if (end > now) out.expiresAt = end;
+  return out;
+}
+
 async function fetchAppleTraffic(lat, lon) {
   const targets = APPLE_BEARINGS.map((b) => ({
     bearing: b,
@@ -1324,6 +1364,8 @@ async function fetchAppleTraffic(lat, lon) {
   }));
   const warnings = [];
   const raw = new Map();
+  const incidents = new Map();
+  const now = Date.now();
   let okCount = 0;
   let routeCount = 0;
   const results = await Promise.all(
@@ -1340,6 +1382,14 @@ async function fetchAppleTraffic(lat, lon) {
     if (!data) continue;
     okCount++;
     for (const wr of data.waypointRoute || []) {
+      for (const inc of wr.incidentsOnRouteLegs || []) {
+        const alert = appleIncidentAlert(inc, now);
+        if (!alert) continue;
+        if (haversineMi(lat, lon, alert.lat, alert.lon) > RADIUS_MI + 0.25) continue;
+        const key = alert.id;
+        const old = incidents.get(key);
+        if (!old || (alert.t || 0) >= (old.t || 0)) incidents.set(key, alert);
+      }
       for (const leg of wr.routeLeg || []) {
         routeCount++;
         const path = leg.decodedPathLeg || [];
@@ -1387,13 +1437,15 @@ async function fetchAppleTraffic(lat, lon) {
   const kept = [...raw.values()].sort((a, b) => (b.k === "h") - (a.k === "h") || b.n - a.n);
   const trimmed = kept.slice(0, APPLE_MAX_SEGMENTS);
   const traffic = trimmed.map((s, i) => ({ id: "ap-" + i, k: s.k, a: s.a, b: s.b }));
+  const alerts = [...incidents.values()].sort((a, b) => (b.t || 0) - (a.t || 0)).slice(0, 80);
   const out = {
-    alerts: [],
+    alerts,
     traffic,
     heavy: traffic.filter((s) => s.k === "h").length,
     slow: traffic.filter((s) => s.k !== "h").length,
     queries: okCount,
     routes: routeCount,
+    incidents: alerts.length,
     total: kept.length,
     mode: "routes",
     center: { lat: appleRound(lat), lon: appleRound(lon) },

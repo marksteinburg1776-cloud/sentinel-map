@@ -53,6 +53,13 @@
     BAD_WEATHER_SLIPPERY_ROAD: "Slippery road",
     PERMANENT_HAZARD_SPEED_BUMP: "Speed bump",
     PERMANENT_HAZARD_SCHOOL_ZONE: "School zone",
+    APPLE_ACCIDENT: "Accident",
+    APPLE_HAZARD: "Hazard",
+    APPLE_CONSTRUCTION: "Construction",
+    APPLE_LANE_CLOSURE: "Lane closure",
+    APPLE_ROAD_CLOSURE: "Road closure",
+    APPLE_AREA_INCIDENT: "Area incident",
+    APPLE_OTHER: "Traffic incident",
   };
 
   const SRC_LABEL = {
@@ -60,7 +67,7 @@
     wzsabre: "wzSabre",
     drivesmarter: "DriveSmarter",
     gmaps: "gMaps",
-    applemaps: "Apple",
+    applemaps: "Apple Maps",
     leoflights: "LEO flights",
     excam: "ExCam",
   };
@@ -636,12 +643,16 @@
       }
       S.apple.data = {
         traffic: data.traffic,
+        alerts: Array.isArray(data.alerts) ? data.alerts : [],
         heavy: Number(data.heavy) || 0,
         slow: Number(data.slow) || 0,
       };
       S.apple.at = Date.now();
       S.apple.error = null;
       refreshTraffic();
+      rebuildAlerts();
+      updatePills(true);
+      updateCounts();
     } catch (e) {
       if (reqId !== appleRequest) return;
       S.apple.error = (e && e.message) || "network";
@@ -1021,19 +1032,41 @@
     return Array.from(seen.values());
   }
 
+  function trafficCategory(a) {
+    const s = (String(a.cls || "") + " " + String(a.sub || "")).toUpperCase();
+    if (/ACCIDENT|CRASH/.test(s)) return "accident";
+    if (/CONSTRUCTION|ROADWORK/.test(s)) return "construction";
+    if (/LANE_CLOS|LANE_CLOSURE|ROAD_CLOSED|TURN_CLOSED|CLOSURE/.test(s)) return "closure";
+    if (/HAZARD|OBJECT|POT_HOLE|ICE|OIL|ANIMALS|WEATHER|EMERGENCY/.test(s)) return "hazard";
+    return "";
+  }
+
   function trafficItems() {
-    if (!S.feed) return [];
     const byId = new Map();
-    for (const a of S.feed.alerts) {
-      if (a.kind !== "traffic" || byId.has(a.id)) continue;
-      byId.set(a.id, a);
+    if (S.feed) {
+      for (const a of S.feed.alerts) {
+        if (a.kind !== "traffic" || byId.has(a.id)) continue;
+        byId.set(a.id, a);
+      }
     }
-    const list = Array.from(byId.values()).sort((a, b) => (b.t || 0) - (a.t || 0));
+    const list = Array.from(byId.values());
+    const apple = S.apple && S.apple.data && Array.isArray(S.apple.data.alerts) ? S.apple.data.alerts : [];
+    for (const a of apple) {
+      if (!a || a.kind !== "traffic" || !notExpired(a)) continue;
+      list.push(a);
+    }
+    list.sort((a, b) => (b.t || 0) - (a.t || 0));
 
     const kept = [];
     for (const a of list) {
-      const twin = kept.some((k) => k.cls === a.cls && k.sub === a.sub &&
-        hav(k.lat, k.lon, a.lat, a.lon) < 0.25);
+      const cat = trafficCategory(a);
+      const twin = kept.some((k) => {
+        if (k.cls === a.cls && k.sub === a.sub) return hav(k.lat, k.lon, a.lat, a.lon) < 0.25;
+        if (a.src === "applemaps" && k.src !== "applemaps" && cat && trafficCategory(k) === cat) {
+          return hav(k.lat, k.lon, a.lat, a.lon) < 0.22;
+        }
+        return false;
+      });
       if (!twin) kept.push(a);
     }
     return kept;
@@ -1384,6 +1417,8 @@
         if (a.src === "drivesmarter") {
           const conf = a.confidence != null ? Math.round(Number(a.confidence)) + "% confidence" : "";
           meta.textContent = conf + (conf && a.thumbs ? " · " : "") + (a.thumbs ? "👍 " + a.thumbs : "");
+        } else if (a.src === "applemaps") {
+          meta.textContent = a.thumbs ? "👍 " + a.thumbs + (a.thumbs === 1 ? " report" : " reports") : "Apple Maps";
         } else {
           meta.textContent = a.thumbs ? "👍 " + a.thumbs : "No votes yet";
         }
@@ -1565,12 +1600,6 @@
   }
 
   function updateCounts() {
-    if (!S.feed) {
-      $("countPolice").textContent = "0";
-      $("countTraffic").textContent = "0";
-      $("countCams").textContent = "0";
-      return;
-    }
     $("countPolice").textContent = policeItems().length;
     $("countTraffic").textContent = trafficItems().length;
     let cams = 0;
