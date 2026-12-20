@@ -91,6 +91,16 @@
     HALO2: "Halo 2",
   };
 
+  const DEFENDER_LABEL = {
+    RED_LIGHT_CAMERA: "Red-light camera",
+    SPEED_CAMERA: "Speed camera",
+    AIR_PATROL: "Air patrol",
+    AVERAGE_SPEED_CAMERA: "Average speed camera",
+    RED_LIGHT_SPEED_CAMERA: "Red-light + speed camera",
+    HOV_LANE_CAMERA: "HOV lane camera",
+    SPEED_TRAP: "Speed trap",
+  };
+
   const $ = (id) => document.getElementById(id);
 
   const savedSrc = localStorage.getItem(STORE + "src");
@@ -104,11 +114,11 @@
     lastFetchStart: 0,
     lastFetchCenter: null,
 
-    gmaps: { data: null, at: 0, error: null, fetching: false, center: null },
-    apple: { data: null, at: 0, error: null, fetching: false, center: null },
-    ds: { data: null, at: 0, error: null, fetching: false, center: null },
+    gmaps: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
+    apple: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
+    ds: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
 
-    flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0 },
+    flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0, retryTimer: null, retryDelay: 0 },
     cams: null,
     camsAt: 0,
     camsError: false,
@@ -153,6 +163,8 @@
   let activeController = null;
   let activeRequest = 0;
   let fetchDebounce = null;
+  let feedRetryTimer = null;
+  let feedRetryDelay = 0;
   let moveTimer = null;
 
   const hav = (a, b, c, d) => {
@@ -197,7 +209,10 @@
     if (a.kind === "police") return TYPE_LABEL[a.sub] || "Police reported";
     if (a.kind === "radar") return "Radar alert" + (a.sub ? " - " + bandLabel(a) : "");
     if (a.kind === "laser") return "Laser alert";
-    if (a.kind === "camera") return "Mobile camera";
+    if (a.kind === "camera") {
+      if (a.database === "defender") return DEFENDER_LABEL[a.sub] || a.label || "Defender camera";
+      return "Mobile camera";
+    }
     return TYPE_LABEL[a.sub] || (a.cls === "ROAD_CLOSED" ? "Road closed" : "Traffic incident");
   };
 
@@ -528,6 +543,11 @@
       S.feedAt = Date.now();
       S.fetchError = null;
       S.errorCode = null;
+      if (feedRetryTimer) {
+        clearTimeout(feedRetryTimer);
+        feedRetryTimer = null;
+      }
+      feedRetryDelay = 0;
     } catch (e) {
       if (reqId !== activeRequest) return;
       S.errorCode = (e && e.code) || "network";
@@ -538,6 +558,16 @@
         S.fetchError = (e && e.message) || "network";
         if (/quota/i.test(S.fetchError)) S.errorCode = "quota";
       }
+      // Quick backoff retry for a transient backend error instead of waiting
+      // for the next 30 s refresh tick.
+      if (!feedRetryTimer && !document.hidden) {
+        const delay = feedRetryDelay || 6000;
+        feedRetryDelay = Math.min(30000, delay * 2);
+        feedRetryTimer = setTimeout(() => {
+          feedRetryTimer = null;
+          if (!S.fetching && S.pos && !document.hidden) loadFeed();
+        }, delay);
+      }
     } finally {
       clearTimeout(timeout);
       if (reqId === activeRequest) {
@@ -545,6 +575,24 @@
         activeController = null;
         rebuildAll();
       }
+    }
+  }
+
+  function scheduleOverlayRetry(state, fn) {
+    if (state.retryTimer) return;
+    const delay = state.retryDelay || 6000;
+    state.retryDelay = Math.min(30000, delay * 2);
+    state.retryTimer = setTimeout(() => {
+      state.retryTimer = null;
+      if (!S.pos) return;
+      fn({ lat: S.pos.lat, lon: S.pos.lon });
+    }, delay);
+  }
+
+  function clearOverlayRetry(state) {
+    if (state.retryTimer) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
     }
   }
 
@@ -562,6 +610,7 @@
         return;
       }
     }
+    clearOverlayRetry(S.gmaps);
     const reqId = ++gmapsRequest;
     S.gmaps.center = center;
     S.gmaps.fetching = true;
@@ -591,10 +640,12 @@
       };
       S.gmaps.at = Date.now();
       S.gmaps.error = null;
+      S.gmaps.retryDelay = 0;
       refreshTraffic();
     } catch (e) {
       if (reqId !== gmapsRequest) return;
       S.gmaps.error = (e && e.message) || "network";
+      scheduleOverlayRetry(S.gmaps, loadGmaps);
     } finally {
       clearTimeout(timeout);
       if (reqId === gmapsRequest) {
@@ -619,6 +670,7 @@
         return;
       }
     }
+    clearOverlayRetry(S.apple);
     const reqId = ++appleRequest;
     S.apple.center = center;
     S.apple.fetching = true;
@@ -649,6 +701,7 @@
       };
       S.apple.at = Date.now();
       S.apple.error = null;
+      S.apple.retryDelay = 0;
       refreshTraffic();
       rebuildAlerts();
       updatePills(true);
@@ -656,6 +709,7 @@
     } catch (e) {
       if (reqId !== appleRequest) return;
       S.apple.error = (e && e.message) || "network";
+      scheduleOverlayRetry(S.apple, loadApple);
     } finally {
       clearTimeout(timeout);
       if (reqId === appleRequest) {
@@ -681,6 +735,7 @@
         return;
       }
     }
+    clearOverlayRetry(d);
     const reqId = ++dsRequest;
     d.center = center;
     d.fetching = true;
@@ -703,15 +758,18 @@
       if (!res.ok || !data || !data.ok || !Array.isArray(data.alerts)) {
         throw new Error((data && (data.message || data.error)) || ("DriveSmarter backend returned HTTP " + res.status));
       }
-      d.data = { alerts: data.alerts };
+      d.data = { alerts: data.alerts, defender: Number(data.defender) || 0, live: Number(data.live) || 0, defenderAvailable: data.defenderAvailable !== false };
       d.at = Date.now();
       d.error = null;
+      d.retryDelay = 0;
       rebuildAlerts();
       updatePills(true);
       updateCounts();
+      updateSourceStatus();
     } catch (e) {
       if (reqId !== dsRequest) return;
       d.error = (e && e.message) || "network";
+      scheduleOverlayRetry(d, loadDriveSmarter);
       updateSourceStatus();
     } finally {
       clearTimeout(timeout);
@@ -741,7 +799,8 @@
     }
     const movedSince = f.center ? hav(f.center.lat, f.center.lon, center.lat, center.lon) / 1.609344 : Infinity;
     if (f.at && !f.error && now - f.at < FLIGHT_REFRESH_MS - 5000 && movedSince < 1) return;
-    if (!f.at && f.lastAttempt && now - f.lastAttempt < 10000) return;
+    if (!f.at && f.lastAttempt && now - f.lastAttempt < 5000) return;
+    clearOverlayRetry(f);
     const reqId = ++flightsRequest;
     f.center = center;
     f.fetching = true;
@@ -772,11 +831,13 @@
       };
       f.at = Date.now();
       f.error = null;
+      f.retryDelay = 0;
       f.center = center;
       rebuildAll();
     } catch (e) {
       if (reqId !== flightsRequest) return;
       f.error = (e && e.message) || "network";
+      scheduleOverlayRetry(f, loadFlights);
       updateSourceStatus();
     } finally {
       clearTimeout(timeout);
@@ -926,6 +987,8 @@
       const age = Math.max(0, Date.now() - d.at);
       lvl = age < 90000 ? "ok" : "warn";
       desc = "live · " + ageShort(age);
+      if (d.data.defender) desc += " · " + d.data.defender + " Defender";
+      if (d.data.defenderAvailable === false) desc += " · Defender off";
     }
     return sourceChip(lvl, SRC_LABEL.drivesmarter || "DriveSmarter", desc, "drivesmarter");
   }
@@ -1021,11 +1084,22 @@
     return S.feed.alerts.filter((a) => a.kind === "police" && notExpired(a));
   }
 
+  function defenderItems() {
+    const alerts = S.ds && S.ds.data && Array.isArray(S.ds.data.alerts) ? S.ds.data.alerts : [];
+    const seen = new Map();
+    for (const a of alerts) {
+      if (!a || a.kind !== "camera" || a.database !== "defender") continue;
+      if (seen.has(a.id)) continue;
+      seen.set(a.id, a);
+    }
+    return Array.from(seen.values());
+  }
+
   function driveSmarterItems() {
     const alerts = S.ds && S.ds.data && Array.isArray(S.ds.data.alerts) ? S.ds.data.alerts : [];
     const seen = new Map();
     for (const a of alerts) {
-      if (a.kind !== "radar" && a.kind !== "laser") continue;
+      if (!a || (a.kind !== "radar" && a.kind !== "laser")) continue;
       if (!notExpired(a) || seen.has(a.id)) continue;
       seen.set(a.id, a);
     }
@@ -1088,7 +1162,9 @@
   }
 
   function itemSource(a) {
-    if (a.src === "drivesmarter") return "Drive Smarter community";
+    if (a.src === "drivesmarter") {
+      return a.database === "defender" ? "Defender Database" : "Drive Smarter community";
+    }
     return SRC_LABEL[a.src] || SRC_LABEL[S.source] || "Waze";
   }
 
@@ -1111,6 +1187,9 @@
     if (a.sub === "POLICE_HIDING") cls += " hiding";
     if (a.sub === "POLICE_WITH_MOBILE_CAMERA") cls += " mobile";
     if (a.sub === "ACCIDENT_MAJOR" || a.sub === "ROAD_CLOSED_EVENT") cls += " major";
+    if (a.kind === "camera" && a.database === "defender") {
+      cls += " def " + (a.pin === "red" ? "red" : a.pin === "air" ? "air" : a.pin === "hov" ? "hov" : "speed");
+    }
     return L.divIcon({
       className: "",
       html: '<div class="pin ' + cls + '">' + (PIN_SVG[a.kind] || PIN_SVG.camera) + "</div>",
@@ -1124,7 +1203,10 @@
     const list = [];
     list.push(...flightItems());
     if (S.layers.police) list.push(...policeItems());
-    if (S.layers.ds) list.push(...driveSmarterItems());
+    if (S.layers.ds) {
+      list.push(...driveSmarterItems());
+      list.push(...defenderItems());
+    }
     if (S.layers.traffic) list.push(...trafficItems());
     list.push(...wazeCameraItems());
     return list;
@@ -1209,6 +1291,19 @@
         Math.round(Number(a.roadProximity) || 0) + "%" +
         (extra.length ? "<br>" + extra.join(" · ") : "") +
         "<br><small>seen " + ageText(a.t) + "</small></div>";
+    } else if (a.kind === "camera" && a.database === "defender") {
+      const extra = [];
+      if (a.speedLimitMph != null && a.speedLimitMph !== "") extra.push("Limit " + Math.round(Number(a.speedLimitMph)) + " mph");
+      if (a.zoneSize > 1) {
+        if (a.zoneRole === "START") extra.push("Average speed zone start (" + a.zoneSize + " points)");
+        else if (a.zoneRole === "END") extra.push("Average speed zone end (" + a.zoneSize + " points)");
+        else if (a.zoneRole === "MIDDLE") extra.push("Average speed zone midpoint (" + a.zoneSize + " points)");
+      }
+      if (a.direction != null) extra.push("Heading " + Math.round(Number(a.direction)) + "°");
+      html = '<div class="popup"><b>' + esc(titleFor(a)) + "</b><br>" +
+        esc(itemSource(a)) + (dist != null ? " · " + (dist / 1.609344).toFixed(1) + " mi" : "") +
+        (extra.length ? "<br>" + extra.join(" · ") : "") +
+        "<br><small>Fixed camera · historical database</small></div>";
     } else {
       const extra = [];
       if (a.kind === "radar" || a.kind === "laser") {
@@ -1296,15 +1391,23 @@
   }
 
   function nearestCamera() {
-    if (!S.cams || !S.cams.cams || !map) return null;
+    if (!map) return null;
     const c = map.getCenter();
     let best = null, bestD = Infinity;
-    for (const cam of S.cams.cams) {
-      const flags = cam[2];
-      if ((flags & 1) && !S.layers.speed) continue;
-      if ((flags & 2) && !S.layers.red) continue;
-      const d = hav(c.lat, c.lng, cam[0], cam[1]);
-      if (d < bestD) { bestD = d; best = cam; }
+    if (S.cams && S.cams.cams) {
+      for (const cam of S.cams.cams) {
+        const flags = cam[2];
+        if ((flags & 1) && !S.layers.speed) continue;
+        if ((flags & 2) && !S.layers.red) continue;
+        const d = hav(c.lat, c.lng, cam[0], cam[1]);
+        if (d < bestD) { bestD = d; best = [cam[0], cam[1]]; }
+      }
+    }
+    if (S.layers.ds) {
+      for (const cam of defenderItems()) {
+        const d = hav(c.lat, c.lng, cam.lat, cam.lon);
+        if (d < bestD) { bestD = d; best = [cam.lat, cam.lon]; }
+      }
     }
     return best;
   }
@@ -1321,7 +1424,10 @@
 
   function makePill(a) {
     const el = document.createElement("div");
-    el.className = "pill " + a.kind;
+    const kindClass = a.kind === "camera" ? "cam" : a.kind;
+    el.className = "pill " + kindClass + " pill-new" +
+      (a.kind === "camera" && a.database === "defender" && a.pin === "red" ? " red" : "");
+    setTimeout(() => el.classList.remove("pill-new"), 240);
     el.innerHTML =
       '<div class="pill-arrow"><svg viewBox="0 0 24 24" aria-hidden="true">' +
       '<path d="M12 2l7 9h-4v11h-6V11H5z" fill="currentColor"/></svg></div>' +
@@ -1345,7 +1451,10 @@
     const items = [];
     items.push(...flightItems());
     if (S.layers.police) items.push(...policeItems());
-    if (S.layers.ds) items.push(...driveSmarterItems());
+    if (S.layers.ds) {
+      items.push(...driveSmarterItems());
+      items.push(...defenderItems());
+    }
     if (S.layers.traffic) items.push(...trafficItems());
 
     const inAlertRange = (a) => {
@@ -1355,7 +1464,10 @@
         : a.kind === "police"
           ? POLICE_ALERT_MI
           : OTHER_ALERT_MI;
-      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= limitMi * 1.609344;
+      // Small hysteresis band so GPS jitter at the radius edge does not make
+      // an already visible pill drop out and immediately re-enter.
+      const slackMi = lastPills.has(pillKey(a)) ? 0.12 : 0;
+      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= (limitMi + slackMi) * 1.609344;
     };
 
     const nearby = items
@@ -1371,12 +1483,15 @@
     let flightCount = 0;
     let policeCount = 0;
     let trafficCount = 0;
+    let cameraCount = 0;
     for (const a of nearby) {
       if (a.kind === "flight" && flightCount < 4) { shown.push(a); flightCount++; }
       else if (a.kind === "police" && policeCount < 8) { shown.push(a); policeCount++; }
       else if ((a.kind === "traffic" || a.kind === "radar" || a.kind === "laser") && trafficCount < 5) { shown.push(a); trafficCount++; }
+      else if (a.kind === "camera" && a.database === "defender" && cameraCount < 2) { shown.push(a); cameraCount++; }
     }
 
+    const desired = [];
     for (const a of shown) {
       const key = pillKey(a);
       nowIn.add(key);
@@ -1384,14 +1499,20 @@
       if (!el) {
         el = makePill(a);
         pillEls.set(key, el);
+      } else if (el._dying) {
+        clearTimeout(el._outTimer);
+        el._outTimer = null;
+        el._dying = false;
+        el.classList.remove("out");
       }
 
-      tray.appendChild(el);
+      desired.push(el);
+      const isFixedCam = a.kind === "camera" && a.database === "defender";
       const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
       const bearing = bearingTo(S.pos.lat, S.pos.lon, a.lat, a.lon);
       el.querySelector(".pill-arrow svg").style.transform = "rotate(" + Math.round(bearing) + "deg)";
       el.querySelector(".badge").textContent = itemSource(a);
-      el.querySelector(".age").textContent = ageText(a.t);
+      el.querySelector(".age").textContent = isFixedCam ? "fixed" : ageText(a.t);
       if (a.kind === "flight") {
         const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
         el.querySelector(".pill-title").innerHTML = "Suspicious aircraft" +
@@ -1410,6 +1531,17 @@
         bits.push(n + (n === 1 ? " confirmation" : " confirmations"));
         if (a.direction != null) bits.push("Heading " + Math.round(Number(a.direction)) + "°");
         el.querySelector(".street").textContent = "· " + bits.join(" · ");
+      } else if (a.kind === "camera" && a.database === "defender") {
+        el.querySelector(".pill-title").textContent = titleFor(a);
+        el.querySelector(".thumbs").innerHTML = a.speedLimitMph != null && a.speedLimitMph !== ""
+          ? "<strong>Limit " + Math.round(Number(a.speedLimitMph)) + " mph</strong>"
+          : "<strong>Fixed camera</strong>";
+        const bits = ["Defender Database"];
+        if (a.zoneSize > 1) {
+          if (a.zoneRole === "START") bits.push("avg-speed zone start");
+          else if (a.zoneRole === "END") bits.push("avg-speed zone end");
+        }
+        el.querySelector(".street").textContent = "· " + bits.join(" · ");
       } else {
         el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
           (a.sub && a.kind === "traffic" && TYPE_LABEL[a.sub] && a.cls !== "JAM" ? "" : "");
@@ -1426,17 +1558,31 @@
         street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
       }
       el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
-      el.classList.toggle("pill-stale", Date.now() - (a.fa || a.t) > 45 * 60000);
+      el.classList.toggle("pill-stale", !isFixedCam && Date.now() - (a.fa || a.t) > 45 * 60000);
+    }
+
+    // Keep DOM order matching nearest-first order, but only move nodes that
+    // are actually out of place. Re-appending every pill on each GPS tick
+    // restarts the entrance animation and makes the tray flash.
+    let cursor = tray.firstElementChild;
+    for (const el of desired) {
+      if (el === cursor) {
+        cursor = cursor.nextElementSibling;
+        continue;
+      }
+      tray.insertBefore(el, cursor);
     }
 
     for (const [key, el] of pillEls) {
-      if (!nowIn.has(key)) {
-        el.classList.add("out");
-        setTimeout(() => {
-          if (el.parentNode) el.parentNode.removeChild(el);
-        }, 180);
-        pillEls.delete(key);
-      }
+      if (nowIn.has(key) || el._dying) continue;
+      el._dying = true;
+      el.classList.add("out");
+      el._outTimer = setTimeout(() => {
+        el._dying = false;
+        el._outTimer = null;
+        if (el.parentNode) el.parentNode.removeChild(el);
+        if (pillEls.get(key) === el) pillEls.delete(key);
+      }, 190);
     }
     if (announce) {
       announcePolice(shown);
@@ -1603,12 +1749,17 @@
     $("countPolice").textContent = policeItems().length;
     $("countTraffic").textContent = trafficItems().length;
     let cams = 0;
+    const b = map ? map.getBounds().pad(0.15) : null;
     if (S.cams && S.cams.cams) {
-      const b = map ? map.getBounds().pad(0.15) : null;
       if (b) {
         for (const c of S.cams.cams) {
           if (b.contains([c[0], c[1]])) cams++;
         }
+      }
+    }
+    if (S.layers.ds) {
+      for (const c of defenderItems()) {
+        if (!b || b.contains([c.lat, c.lon])) cams++;
       }
     }
     $("countCams").textContent = cams;

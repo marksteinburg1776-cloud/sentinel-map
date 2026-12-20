@@ -178,10 +178,10 @@ button { font-family: inherit; }
   background: var(--panel);
   backdrop-filter: blur(18px);
   box-shadow: var(--shadow);
-  animation: pill-in 0.18s ease-out;
   cursor: pointer;
   overflow: hidden;
 }
+.pill.pill-new { animation: pill-in 0.18s ease-out; }
 .pill::before {
   content: "";
   position: absolute;
@@ -195,6 +195,7 @@ button { font-family: inherit; }
 .pill.flight::before { background: #a855f7; }
 .pill.radar::before { background: #0e7490; }
 .pill.laser::before { background: #be123c; }
+.pill.cam.red::before { background: #dc2626; }
 .pill.out { animation: pill-out 0.18s ease-in forwards; }
 @keyframes pill-in { from { opacity: 0; transform: translateX(16px) scale(0.98); } }
 @keyframes pill-out { to { opacity: 0; transform: translateX(20px) scale(0.98); } }
@@ -602,6 +603,9 @@ body.has-banner .source-status { bottom: 84px; }
 .pin.laser { background: #be123c; }
 .pin.cam.red { background: #dc2626; }
 .pin.cam.speed { background: #d69e2e; }
+.pin.cam.air { background: #0e7490; }
+.pin.cam.hov { background: #0b7fbe; }
+.pin.cam.def { border-style: dashed; }
 .pin.pulse::after {
   content: "";
   position: absolute;

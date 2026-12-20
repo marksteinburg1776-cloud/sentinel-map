@@ -16,6 +16,26 @@ const MAX_AGE_MS = {
   traffic: 48 * 3600 * 1000,
 };
 
+// Temporary Cloudflare accounts cap each Worker invocation at 10 subrequests
+// (raw cloudflare:sockets connections and fetch() calls both count). Each
+// top-level fetch gets its own budget object threaded through the call chain
+// (module globals are shared across concurrent requests in an isolate) and
+// keeps a small reserve so a flaky upstream plus retries fails gracefully
+// instead of killing the whole invocation with "Too many subrequests".
+const SUBREQUEST_BUDGET = 9;
+function makeBudget(limit) {
+  return { limit: limit || SUBREQUEST_BUDGET, used: 0 };
+}
+function budgetError() {
+  return new WazeError("network: subrequest budget exhausted");
+}
+function takeSubrequest(budget) {
+  if (!budget) return true;
+  if (budget.used >= budget.limit) return false;
+  budget.used++;
+  return true;
+}
+
 const DEVICES = [
   ["samsung", "SM-S928B", "16-SDK36", 1440, 3088],
   ["samsung", "SM-A546B", "15-SDK35", 1080, 2340],
@@ -135,9 +155,10 @@ function decodeChunkedBody(buf) {
 // sends Cf-Worker / Cloudflare egress headers that several upstream WAFs
 // (Waze, Apple Maps, Google) reject with 403, and each fetch counts against the
 // 10-subrequest invocation limit. Working over a socket avoids both.
-async function rawSocketRequest(method, host, path, headers, body, timeoutMs) {
+async function rawSocketRequest(method, host, path, headers, body, timeoutMs, budget) {
   const connect = await getSocketConnect();
   if (!connect) return null;
+  if (!takeSubrequest(budget)) throw budgetError(budget);
   const hasBody = body != null;
   const bodyBytes = !hasBody ? new Uint8Array(0) : (typeof body === "string" ? utf8(body) : body);
   let socket;
@@ -223,12 +244,33 @@ async function rawSocketRequest(method, host, path, headers, body, timeoutMs) {
   return { status, headers: outHeaders, body: bodyBuf, setCookies };
 }
 
-async function rawSocketPost(host, path, headers, body, timeoutMs) {
-  return rawSocketRequest("POST", host, path, headers, body, timeoutMs);
+async function rawSocketPost(host, path, headers, body, timeoutMs, budget) {
+  return rawSocketRequest("POST", host, path, headers, body, timeoutMs, budget);
 }
 
-async function rawSocketGet(host, path, headers, timeoutMs) {
-  return rawSocketRequest("GET", host, path, headers, null, timeoutMs);
+async function rawSocketGet(host, path, headers, timeoutMs, budget) {
+  return rawSocketRequest("GET", host, path, headers, null, timeoutMs, budget);
+}
+
+// Retry fast socket failures (empty/reset/malformed responses) once. Timeouts
+// are not retried here because the caller already has a fetch fallback and the
+// frontend aborts each request after 45 s.
+async function rawSocketRetry(method, host, path, headers, body, timeoutMs, attempts, budget) {
+  const tries = Math.max(1, attempts || 2);
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const res = await rawSocketRequest(method, host, path, headers, body, timeoutMs, budget);
+      if (res) return res;
+      return null;
+    } catch (e) {
+      lastErr = e;
+      if (i + 1 >= tries) break;
+      if (/timeout|budget/i.test(String((e && e.message) || ""))) break;
+      await sleep(180 + i * 240);
+    }
+  }
+  throw lastErr || new WazeError("network: request failed");
 }
 
 const encoder = new TextEncoder();
@@ -505,14 +547,14 @@ class WazeClient {
     return String(this.seq++);
   }
 
-  async post(path, body, headers) {
+  async post(path, body, headers, budget) {
     const h = Object.assign({}, headers);
     if (this.cookies.size) {
       h.cookie = Array.from(this.cookies, ([k, v]) => k + "=" + v).join("; ");
     }
     let status = 0;
     let buf;
-    const raw = await rawSocketPost(HOST, path, h, body, UPSTREAM_TIMEOUT_MS);
+    const raw = await rawSocketRetry("POST", HOST, path, h, body, UPSTREAM_TIMEOUT_MS, 2, budget);
     if (raw) {
       status = raw.status;
       buf = raw.body;
@@ -522,6 +564,7 @@ class WazeClient {
       }
     } else {
       let res;
+      if (!takeSubrequest(budget)) throw budgetError(budget);
       try {
         res = await fetch("https://" + HOST + path, {
           method: "POST",
@@ -581,14 +624,14 @@ class WazeClient {
     return protoLine(fMsg(2184, ci));
   }
 
-  async register(lat, lon) {
+  async register(lat, lon, budget) {
     const body = this.clientInfoLine(lat, lon) + "\n" + protoLine(fMsg(2219, new Uint8Array(0)));
     const headers = {
       "User-Agent": APP_VERSION,
       "x-waze-network-version": "3",
       "sequence-number": this.nextSeq(),
     };
-    const raw = await this.post("/rtserver/distrib/static", body, headers);
+    const raw = await this.post("/rtserver/distrib/static", body, headers, budget);
     const batch = parseMessage(raw);
     const err = firstError(batch);
     if (err) throw new WazeError("register: " + err);
@@ -605,7 +648,7 @@ class WazeClient {
     throw new WazeError("register: no RegisterSuccessful (" + raw.length + "B)");
   }
 
-  async login(lat, lon) {
+  async login(lat, lon, budget) {
     if (!this.credentials) throw new WazeError("login before register");
     this.cookies.clear();
     const cred = concat(fBytes(1, this.credentials.username), fBytes(2, this.credentials.password));
@@ -622,7 +665,7 @@ class WazeClient {
     };
     let raw;
     try {
-      raw = await this.post("/rtserver/distrib/login", body, headers);
+      raw = await this.post("/rtserver/distrib/login", body, headers, budget);
     } catch (e) {
       if (e instanceof SessionExpired) throw new AccountRejected("login " + e.message);
       throw e;
@@ -647,7 +690,7 @@ class WazeClient {
     throw new AccountRejected("login: no LoginSuccess (" + raw.length + "B)");
   }
 
-  async command(payload, retry = true) {
+  async command(payload, retry = true, budget) {
     if (!this.sessionId) throw new SessionExpired("command before login");
     const uid = toBase64(
       concat(fVar(1, this.sessionId), fBytes(2, this.secret), fVar(3, PROTOCOL_VERSION)),
@@ -662,12 +705,12 @@ class WazeClient {
     };
     let raw;
     try {
-      raw = await this.post("/rtserver/distrib/command", payload, headers);
+      raw = await this.post("/rtserver/distrib/command", payload, headers, budget);
     } catch (e) {
 
       if (retry && e instanceof WazeError && /HTTP 50|HTTP 429/.test(e.message)) {
         await sleep(1200);
-        return this.command(payload, false);
+        return this.command(payload, false, budget);
       }
       throw e;
     }
@@ -679,7 +722,7 @@ class WazeClient {
       if (low.includes("quota")) throw new QuotaExceeded(err);
       if (low.includes("retry") && retry) {
         await sleep(900);
-        return this.command(payload, false);
+        return this.command(payload, false, budget);
       }
       if (low.includes("relogin") || low.includes("unknown userid") || low.includes("secretkey missing")) {
         this.sessionId = 0;
@@ -690,18 +733,18 @@ class WazeClient {
     return batch;
   }
 
-  queryBox(lonMin, latMin, lonMax, latMax) {
-    return this.command(mapDisplayed([lonMin, latMin, lonMax, latMax]));
+  queryBox(lonMin, latMin, lonMax, latMax, budget) {
+    return this.command(mapDisplayed([lonMin, latMin, lonMax, latMax]), true, budget);
   }
 
-  handshake(lat, lon) {
+  handshake(lat, lon, budget) {
     const body = [
       "SeeMe,1,2,T,T,T,1,-1,1,7",
       "SetMood,1",
       "Location," + lon.toFixed(6) + "," + lat.toFixed(6),
       mapDisplayed([lon - 0.02, lat - 0.02, lon + 0.02, lat + 0.02]),
     ].join("\n");
-    return this.command(body);
+    return this.command(body, true, budget);
   }
 }
 
@@ -758,16 +801,23 @@ async function forgetCreds(env) {
 const HISTORY_MS = 90000;
 let session = null;
 
-function acquireClient() {
-  const now = Date.now();
-  if (!session || now - session.lastUsed > HISTORY_MS) {
-    session = { client: new WazeClient(null), lastUsed: now, busy: true };
-    return { client: session.client, pooled: true, isNew: true };
-  }
-  if (!session.busy) {
-    session.busy = true;
-    const isNew = !session.client.sessionId;
-    return { client: session.client, pooled: true, isNew };
+// Requests handled concurrently by the same isolate must not open a second
+// Waze session for the same account: a second login invalidates the first
+// session and both requests bounce through relogin until the subrequest
+// budget is gone. Wait for the pooled session instead of racing it.
+async function acquireClient() {
+  for (let waited = 0; waited <= 4000; waited += 100) {
+    const now = Date.now();
+    if (!session || now - session.lastUsed > HISTORY_MS) {
+      session = { client: new WazeClient(null), lastUsed: now, busy: true };
+      return { client: session.client, pooled: true, isNew: true };
+    }
+    if (!session.busy) {
+      session.busy = true;
+      const isNew = !session.client.sessionId;
+      return { client: session.client, pooled: true, isNew };
+    }
+    await sleep(100);
   }
 
   return { client: new WazeClient(null), pooled: false, isNew: true };
@@ -783,16 +833,16 @@ function releaseClient(lease, ok) {
   }
 }
 
-async function loginOrRegister(client, lat, lon, env) {
+async function loginOrRegister(client, lat, lon, env, budget) {
   const fixed = !!(env && env.WAZE_USER && env.WAZE_PASS);
   const creds = await loadCreds(env);
   if (creds) client.credentials = creds;
   if (!client.credentials) {
-    await client.register(lat, lon);
+    await client.register(lat, lon, budget);
     await saveCreds(client.credentials, env);
   }
   try {
-    await client.login(lat, lon);
+    await client.login(lat, lon, budget);
     return;
   } catch (e) {
     if (!(e instanceof AccountRejected || e instanceof SessionExpired) || fixed) throw e;
@@ -801,31 +851,32 @@ async function loginOrRegister(client, lat, lon, env) {
   await forgetCreds(env);
   client.credentials = null;
   client.sessionId = 0;
-  await client.register(lat, lon);
+  await client.register(lat, lon, budget);
   await saveCreds(client.credentials, env);
-  await client.login(lat, lon);
+  await client.login(lat, lon, budget);
 }
 
-async function startSession(client, lat, lon, env) {
-  await loginOrRegister(client, lat, lon, env);
+async function startSession(client, lat, lon, env, budget) {
+  await loginOrRegister(client, lat, lon, env, budget);
   try {
-    await client.handshake(lat, lon);
+    await client.handshake(lat, lon, budget);
   } catch (e) {
     if (!(e instanceof SessionExpired || e instanceof AccountRejected || e instanceof WazeError)) throw e;
     if (/quota/i.test(String(e.message))) throw new QuotaExceeded(e.message);
+    if (/budget/i.test(String(e.message))) throw e;
     client.sessionId = 0;
-    await client.login(lat, lon);
-    await client.handshake(lat, lon);
+    await client.login(lat, lon, budget);
+    await client.handshake(lat, lon, budget);
   }
 }
 
-async function queryWithRelogin(client, box, lat, lon, env) {
+async function queryWithRelogin(client, box, lat, lon, env, budget) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      return await client.queryBox(box[0], box[1], box[2], box[3]);
+      return await client.queryBox(box[0], box[1], box[2], box[3], budget);
     } catch (e) {
       if (e instanceof SessionExpired && attempt < 2) {
-        await startSession(client, lat, lon, env);
+        await startSession(client, lat, lon, env, budget);
         continue;
       }
       throw e;
@@ -859,13 +910,16 @@ function boxesAround(lat, lon, src) {
 }
 
 async function fetchWaze(lat, lon, src, env) {
-  const lease = acquireClient();
+  // Waze account creds also use the Cache API (match/put/delete count as
+  // subrequests on the temp account), so leave room for up to 3 cache ops.
+  const budget = makeBudget(7);
+  const lease = await acquireClient();
   const client = lease.client;
   let ok = false;
 
   try {
     if (lease.isNew || !client.sessionId) {
-      await startSession(client, lat, lon, env);
+      await startSession(client, lat, lon, env, budget);
     }
 
     const boxes = boxesAround(lat, lon, src);
@@ -877,7 +931,7 @@ async function fetchWaze(lat, lon, src, env) {
       if (i > 0) await sleep(QUERY_DELAY_MS);
       let batch = null;
       try {
-        batch = await queryWithRelogin(client, boxes[i], lat, lon, env);
+        batch = await queryWithRelogin(client, boxes[i], lat, lon, env, budget);
         queries++;
       } catch (e) {
         if (e instanceof QuotaExceeded) throw e;
@@ -1190,11 +1244,21 @@ function analyzeGoogleTile(img, tile, z, out) {
   }
 }
 
-async function fetchGoogleTile(tile) {
+async function fetchGoogleTile(tile, budget) {
   const url = googleTrafficTileUrl(tile.x, tile.y, tile.z);
   // Cache API calls count toward the 10-subrequest invocation limit on free
   // Workers, so tiles are fetched directly over sockets.
-  const raw = await rawSocketGet("www.google.com", url.slice("https://www.google.com".length), GMAPS_HEADERS, 15000);
+  const path = url.slice("https://www.google.com".length);
+  let raw = null;
+  try {
+    raw = await rawSocketRetry("GET", "www.google.com", path, GMAPS_HEADERS, null, 15000, 2, budget);
+    if (raw && raw.status >= 500 && raw.status < 600) {
+      await sleep(200);
+      raw = await rawSocketGet("www.google.com", path, GMAPS_HEADERS, 15000, budget);
+    }
+  } catch (e) {
+    raw = null;
+  }
   let buf;
   if (raw) {
     if (raw.status < 200 || raw.status >= 300) throw new Error("HTTP " + raw.status);
@@ -1202,6 +1266,7 @@ async function fetchGoogleTile(tile) {
     if (!/image\/png/i.test(ct)) throw new Error("unexpected content-type " + ct);
     buf = raw.body;
   } else {
+    if (!takeSubrequest(budget)) throw new Error("subrequest budget exhausted");
     const res = await fetch(url, { headers: GMAPS_HEADERS, signal: timeoutSignal(15000) });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const ct = res.headers.get("content-type") || "";
@@ -1212,6 +1277,7 @@ async function fetchGoogleTile(tile) {
 }
 
 async function fetchGoogleTraffic(lat, lon) {
+  const budget = makeBudget();
   const z = GMAPS_ZOOM;
   const tiles = googleTrafficTiles(lat, lon, z);
   if (!tiles.length) throw new WazeError("no tiles");
@@ -1219,7 +1285,7 @@ async function fetchGoogleTraffic(lat, lon) {
   const failures = [];
   const results = await Promise.all(tiles.map(async (tile) => {
     try {
-      const buf = await fetchGoogleTile(tile);
+      const buf = await fetchGoogleTile(tile, budget);
       const img = await decodeTrafficTilePng(buf);
       return { tile, img };
     } catch (e) {
@@ -1278,7 +1344,7 @@ function appleDestination(lat, lon, bearingDeg, distMi) {
   return { lat: (p2 * 180) / Math.PI, lon: (l2 * 180) / Math.PI };
 }
 
-async function fetchAppleDirection(lat, lon, dest) {
+async function fetchAppleDirection(lat, lon, dest, budget) {
   const body = JSON.stringify({
     locations: [
       { location: { latitude: lat, longitude: lon } },
@@ -1293,13 +1359,19 @@ async function fetchAppleDirection(lat, lon, dest) {
       serviceTag: { tag: "7d3c1e6a-2b4f-4c8d-9e1a-5f6b7c8d9e0f" },
     },
   });
-  const raw = await rawSocketPost("maps.apple.com", "/data/direction?lang=en-US", APPLE_HEADERS, body, 12000);
+  let raw = null;
+  try {
+    raw = await rawSocketRetry("POST", "maps.apple.com", "/data/direction?lang=en-US", APPLE_HEADERS, body, 12000, 2, budget);
+  } catch (e) {
+    raw = null;
+  }
   let status = 0;
   let text = "";
   if (raw) {
     status = raw.status;
     text = decoder.decode(raw.body);
   } else {
+    if (!takeSubrequest(budget)) throw new Error("subrequest budget exhausted");
     const res = await fetch(APPLE_DIRECTIONS_URL, {
       method: "POST",
       headers: APPLE_HEADERS,
@@ -1358,6 +1430,7 @@ function appleIncidentAlert(inc, now) {
 }
 
 async function fetchAppleTraffic(lat, lon) {
+  const budget = makeBudget();
   const targets = APPLE_BEARINGS.map((b) => ({
     bearing: b,
     dest: appleDestination(lat, lon, b, APPLE_SAMPLE_MI),
@@ -1371,7 +1444,7 @@ async function fetchAppleTraffic(lat, lon) {
   const results = await Promise.all(
     targets.map(async (t) => {
       try {
-        return await fetchAppleDirection(lat, lon, t.dest);
+        return await fetchAppleDirection(lat, lon, t.dest, budget);
       } catch (e) {
         warnings.push("bearings " + t.bearing + ": " + ((e && e.message) || String(e)));
         return null;
@@ -1468,10 +1541,26 @@ const LEOFLIGHTS_HEADERS = {
   "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.7977.167 Safari/537.36",
 };
 
-async function fetchSpectreJson(url, ms) {
+async function fetchSpectreJson(url, ms, budget) {
   let lastErr = null;
+  let target = null;
+  try { target = new URL(url); } catch (e) { target = null; }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
+      let raw = null;
+      if (target) {
+        try {
+          raw = await rawSocketRetry("GET", target.hostname, target.pathname + target.search, LEOFLIGHTS_HEADERS, null, ms, 2, budget);
+        } catch (e) {
+          raw = null;
+          if (/timeout/i.test(String((e && e.message) || ""))) throw e;
+        }
+      }
+      if (raw) {
+        if (raw.status < 200 || raw.status >= 300) throw new Error("HTTP " + raw.status);
+        return JSON.parse(decoder.decode(raw.body));
+      }
+      if (!takeSubrequest(budget)) throw new Error("subrequest budget exhausted");
       const res = await fetch(url, { headers: LEOFLIGHTS_HEADERS, signal: timeoutSignal(ms) });
       if (!res.ok) throw new Error("HTTP " + res.status);
       return await res.json();
@@ -1489,9 +1578,10 @@ function flightSeenMs(value) {
 }
 
 async function fetchFlightAlerts(lat, lon) {
+  const budget = makeBudget();
   const [activeRes, alertsRes] = await Promise.allSettled([
-    fetchSpectreJson(LEOFLIGHTS_ACTIVE_URL, 15000),
-    fetchSpectreJson(LEOFLIGHTS_ALERTS_URL, 15000),
+    fetchSpectreJson(LEOFLIGHTS_ACTIVE_URL, 15000, budget),
+    fetchSpectreJson(LEOFLIGHTS_ALERTS_URL, 15000, budget),
   ]);
   if (activeRes.status !== "fulfilled" || !Array.isArray(activeRes.value)) {
     const why = activeRes.status === "rejected"
@@ -1596,11 +1686,26 @@ async function fetchFlightAlerts(lat, lon) {
 const DRIVESMARTER_UA = "DriveSmarter/4.13.1 (Android)";
 const DRIVESMARTER_AUTH_BASE = "https://api.drivesmarter.com/auth";
 const DRIVESMARTER_ALERTS_BASE = "https://alerts.drivealert.io/api/1_0";
-const DRIVESMARTER_TIMEOUT_MS = 15000;
+const DRIVESMARTER_TIMEOUT_MS = 12000;
 const DRIVESMARTER_TTL_MS = {
   radar: 60 * 60 * 1000,
   laser: 45 * 60 * 1000,
   police: 90 * 60 * 1000,
+};
+const DRIVESMARTER_DEFENDER_MAX = 300;
+const DRIVESMARTER_DEFENDER_TYPES = {
+  100: { name: "RED_LIGHT_CAMERA", label: "Red-light camera", pin: "red" },
+  101: { name: "SPEED_CAMERA", label: "Speed camera", pin: "speed" },
+  102: { name: "AIR_PATROL", label: "Air patrol", pin: "air" },
+  103: { name: "AVERAGE_SPEED_CAMERA", label: "Average speed camera", pin: "speed" },
+  104: { name: "RED_LIGHT_SPEED_CAMERA", label: "Red-light + speed camera", pin: "red" },
+  105: { name: "HOV_LANE_CAMERA", label: "HOV lane camera", pin: "hov" },
+  109: { name: "SPEED_TRAP", label: "Speed trap", pin: "speed" },
+};
+const DRIVESMARTER_DEFENDER_SUBTYPES = {
+  0: "START",
+  1: "MIDDLE",
+  2: "END",
 };
 const DRIVESMARTER_LIVE_TYPES = {
   500: "X_BAND",
@@ -1787,7 +1892,7 @@ function dsExtractAuth(payload) {
   return null;
 }
 
-async function dsAuthPost(path, body) {
+async function dsAuthPost(path, body, budget) {
   let status = 0;
   let text = "";
   const payload = JSON.stringify(body);
@@ -1799,7 +1904,7 @@ async function dsAuthPost(path, body) {
   try {
     let raw = null;
     try {
-      raw = await rawSocketPost("api.drivesmarter.com", "/auth" + path, headers, payload, DRIVESMARTER_TIMEOUT_MS);
+      raw = await rawSocketRetry("POST", "api.drivesmarter.com", "/auth" + path, headers, payload, DRIVESMARTER_TIMEOUT_MS, 2, budget);
     } catch (e) {
       raw = null;
     }
@@ -1807,6 +1912,7 @@ async function dsAuthPost(path, body) {
       status = raw.status;
       text = decoder.decode(raw.body);
     } else {
+      if (!takeSubrequest(budget)) throw new Error("subrequest budget exhausted");
       const res = await fetch(DRIVESMARTER_AUTH_BASE + path, {
         method: "POST",
         headers,
@@ -1839,14 +1945,14 @@ async function dsAuthPost(path, body) {
   return data;
 }
 
-async function dsLogin(cfg) {
+async function dsLogin(cfg, budget) {
   if (!cfg.email || !cfg.password) {
     throw new DriveSmarterError("DriveSmarter sign-in failed", "drivesmarter_auth");
   }
   const data = await dsAuthPost("/v0/user/login", {
     email: cfg.email,
     password: cfg.password,
-  });
+  }, budget);
   const info = dsExtractAuth(data);
   if (!info || !info.token) {
     throw new DriveSmarterError("DriveSmarter sign-in did not return a token", "drivesmarter_auth");
@@ -1856,7 +1962,7 @@ async function dsLogin(cfg) {
   DS_AUTH.email = info.email || cfg.email;
 }
 
-async function dsRenewOnce(cfg) {
+async function dsRenewOnce(cfg, budget) {
   if (DS_AUTH.renewPromise) return DS_AUTH.renewPromise;
   DS_AUTH.renewPromise = (async () => {
     const email = cfg.email || DS_AUTH.email || jwtEmail(DS_AUTH.token || cfg.envJwt);
@@ -1865,7 +1971,7 @@ async function dsRenewOnce(cfg) {
         const data = await dsAuthPost("/v0/user/token-refresh", {
           email,
           refresh_token: DS_AUTH.refreshToken,
-        });
+        }, budget);
         const info = dsExtractAuth(data);
         if (info && info.token) {
           DS_AUTH.token = info.token;
@@ -1878,7 +1984,7 @@ async function dsRenewOnce(cfg) {
       }
     }
     if (cfg.email && cfg.password) {
-      await dsLogin(cfg);
+      await dsLogin(cfg, budget);
       return true;
     }
     return false;
@@ -1890,10 +1996,10 @@ async function dsRenewOnce(cfg) {
   }
 }
 
-async function dsEnsureToken(cfg) {
+async function dsEnsureToken(cfg, budget) {
   if (DS_AUTH.token) return DS_AUTH.token;
   if (cfg.email && cfg.password) {
-    await dsLogin(cfg);
+    await dsLogin(cfg, budget);
     return DS_AUTH.token;
   }
   if (cfg.envJwt) {
@@ -1903,7 +2009,7 @@ async function dsEnsureToken(cfg) {
   throw new DriveSmarterError("DriveSmarter is not configured", "drivesmarter_not_configured");
 }
 
-async function dsRawGet(url, token) {
+async function dsRawGet(url, token, budget) {
   let status = 0;
   let text = "";
   let target;
@@ -1920,7 +2026,11 @@ async function dsRawGet(url, token) {
   try {
     let raw = null;
     try {
-      raw = await rawSocketGet(target.hostname, target.pathname + target.search, headers, DRIVESMARTER_TIMEOUT_MS);
+      raw = await rawSocketRetry("GET", target.hostname, target.pathname + target.search, headers, null, DRIVESMARTER_TIMEOUT_MS, 2, budget);
+      if (raw && raw.status >= 500 && raw.status < 600) {
+        await sleep(200);
+        raw = await rawSocketGet(target.hostname, target.pathname + target.search, headers, DRIVESMARTER_TIMEOUT_MS, budget);
+      }
     } catch (e) {
       raw = null;
     }
@@ -1928,6 +2038,7 @@ async function dsRawGet(url, token) {
       status = raw.status;
       text = decoder.decode(raw.body);
     } else {
+      if (!takeSubrequest(budget)) throw new Error("subrequest budget exhausted");
       const res = await fetch(url, {
         headers,
         signal: timeoutSignal(DRIVESMARTER_TIMEOUT_MS),
@@ -1951,22 +2062,47 @@ async function dsRawGet(url, token) {
   return { res: { ok: status >= 200 && status < 300, status }, data };
 }
 
-async function dsGetBoth(urls, cfg) {
-  let token = await dsEnsureToken(cfg);
-  let results = await Promise.all(urls.map((u) => dsRawGet(u, token)));
-  if (results.some((r) => r.res.status === 401 || r.res.status === 403)) {
-    const renewed = await dsRenewOnce(cfg);
-    if (!renewed) throw new DriveSmarterError("DriveSmarter authorization failed (HTTP 401)", "drivesmarter_auth");
-    token = DS_AUTH.token;
-    results = await Promise.all(urls.map((u) => dsRawGet(u, token)));
+function dsSafeGet(url, token, budget) {
+  return dsRawGet(url, token, budget).catch((err) => ({ res: { ok: false, status: 0 }, data: null, err }));
+}
+
+async function dsGetMany(urls, cfg, budget) {
+  let token = await dsEnsureToken(cfg, budget);
+  let results = await Promise.all(urls.map((u) => dsSafeGet(u, token, budget)));
+  const transient = (r) => r.res.status === 401 || r.res.status === 403 || r.res.status === 429 || r.res.status >= 500;
+  if (results.some(transient)) {
+    let renewed = false;
+    try {
+      renewed = await dsRenewOnce(cfg, budget);
+    } catch (e) {
+      renewed = false;
+    }
+    if (renewed) {
+      token = DS_AUTH.token;
+      const retryIdx = results.map((r, i) => (transient(r) ? i : -1)).filter((i) => i >= 0);
+      const retried = await Promise.all(retryIdx.map((i) => dsSafeGet(urls[i], token, budget)));
+      retryIdx.forEach((i, k) => { results[i] = retried[k]; });
+      // One short retry for requests that still fail right after token renewal
+      // (upstream occasionally answers a transient 403 or 5xx).
+      const againIdx = results.map((r, i) => (r.res.status === 403 || r.res.status === 429 || r.res.status >= 500 ? i : -1)).filter((i) => i >= 0);
+      if (againIdx.length) {
+        await sleep(280);
+        const again = await Promise.all(againIdx.map((i) => dsSafeGet(urls[i], token, budget)));
+        againIdx.forEach((i, k) => { results[i] = again[k]; });
+      }
+    }
   }
-  for (const r of results) {
-    if (r.res.ok) continue;
-    const detail = r.data && typeof r.data === "object" ? String(r.data.message || r.data.error || "").slice(0, 100) : "";
-    const code = r.res.status === 401 || r.res.status === 403 ? "drivesmarter_auth" : "upstream";
-    throw new DriveSmarterError("DriveSmarter HTTP " + r.res.status + (detail ? " (" + detail + ")" : ""), code);
-  }
-  return results.map((r) => r.data);
+  return results;
+}
+
+function dsGetBoth(urls, cfg) {
+  return dsGetMany(urls, cfg);
+}
+
+function dsResultError(r) {
+  const detail = r.data && typeof r.data === "object" ? String(r.data.message || r.data.error || "").slice(0, 100) : "";
+  const code = r.res.status === 401 || r.res.status === 403 ? "drivesmarter_auth" : "upstream";
+  return new DriveSmarterError("DriveSmarter HTTP " + r.res.status + (detail ? " (" + detail + ")" : ""), code);
 }
 
 function dsItems(data) {
@@ -2079,6 +2215,74 @@ function mapDriveSmarterScout(item, now) {
   return out;
 }
 
+function mapDriveSmarterDefender(item, now) {
+  if (!item || typeof item !== "object") return [];
+  const code = Number(item.type);
+  const def = Object.prototype.hasOwnProperty.call(DRIVESMARTER_DEFENDER_TYPES, code)
+    ? DRIVESMARTER_DEFENDER_TYPES[code]
+    : null;
+  if (!def) return [];
+  if (item.id === undefined || item.id === null || String(item.id).trim() === "") return [];
+  const chain = Array.isArray(item.chain) ? item.chain : [];
+  if (!chain.length) return [];
+  const rawId = String(item.id).trim();
+
+  let speedKph = null;
+  for (const c of chain) {
+    if (!c || typeof c !== "object") continue;
+    if (c.spd === undefined || c.spd === null || c.spd === "") continue;
+    const n = Number(c.spd);
+    if (Number.isFinite(n) && n > 0) { speedKph = n; break; }
+  }
+  const speedLimitMph = speedKph !== null ? Math.round(speedKph / 1.609344) : null;
+
+  const out = [];
+  const seenIdx = new Set();
+  for (let i = 0; i < chain.length; i++) {
+    const c = chain[i];
+    if (!c || typeof c !== "object") continue;
+    const lat = Number(c.lat);
+    const lon = Number(c.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
+    if (Math.abs(lat) < 0.0001 && Math.abs(lon) < 0.0001) continue;
+    const idxNum = Number(c.idx);
+    let idx = Number.isFinite(idxNum) && idxNum >= 0 ? Math.floor(idxNum) : i;
+    while (seenIdx.has(idx)) idx = 10000 + i;
+    seenIdx.add(idx);
+    const mdtRaw = c.mdt !== undefined && c.mdt !== null && c.mdt !== "" ? c.mdt : item.mdt;
+    const mdt = Number(mdtRaw);
+    const observedAt = Number.isFinite(mdt) && mdt > 0 ? (mdt < 100000000000 ? mdt * 1000 : mdt) : now;
+    const subRaw = Number(c.subtype);
+    const role = Object.prototype.hasOwnProperty.call(DRIVESMARTER_DEFENDER_SUBTYPES, subRaw)
+      ? DRIVESMARTER_DEFENDER_SUBTYPES[subRaw]
+      : null;
+    const id = "defender:" + rawId + ":" + idx;
+    const point = {
+      id,
+      sourceAlertId: id,
+      type: "camera",
+      subtype: def.name,
+      label: def.label,
+      pin: def.pin,
+      lat: Math.round(lat * 1e6) / 1e6,
+      lon: Math.round(lon * 1e6) / 1e6,
+      confidence: null,
+      confirmations: 0,
+      observedAt,
+      typeCode: code,
+      database: "defender",
+      zoneId: rawId,
+      zoneRole: role,
+      zoneSize: chain.length,
+      speedLimitMph,
+    };
+    const direction = dsDirection(c);
+    if (direction !== null) point.direction = ((direction % 360) + 360) % 360;
+    out.push(point);
+  }
+  return out;
+}
+
 function dedupeDriveSmarter(list) {
   const out = [];
   const seenIds = new Set();
@@ -2093,12 +2297,13 @@ function dedupeDriveSmarter(list) {
 }
 
 function driveSmarterToApi(a) {
+  const isCamera = a.type === "camera";
   const out = {
     id: a.id,
     sourceAlertId: a.sourceAlertId,
     kind: a.type,
     type: a.type,
-    cls: a.type === "police" ? "POLICE" : a.type === "laser" ? "LASER" : "RADAR",
+    cls: a.type === "police" ? "POLICE" : a.type === "laser" ? "LASER" : isCamera ? "DEFENDER_" + a.subtype : "RADAR",
     sub: a.subtype,
     subtype: a.subtype,
     lat: a.lat,
@@ -2108,9 +2313,19 @@ function driveSmarterToApi(a) {
     thumbs: a.confirmations,
     confidence: a.confidence,
     confirmations: a.confirmations,
-    expiresAt: a.expiresAt,
     src: "drivesmarter",
   };
+  if (isCamera) {
+    out.label = a.label || "";
+    out.database = "defender";
+    out.pin = a.pin || "speed";
+    out.zoneId = a.zoneId;
+    out.zoneRole = a.zoneRole || null;
+    out.zoneSize = a.zoneSize;
+    if (a.speedLimitMph != null) out.speedLimitMph = a.speedLimitMph;
+  } else {
+    out.expiresAt = a.expiresAt;
+  }
   if (a.direction !== undefined && a.direction !== null) {
     out.direction = a.direction;
     out.bearing = Math.round(a.direction);
@@ -2127,6 +2342,7 @@ function resetDriveSmarterAuth() {
 }
 
 async function fetchDriveSmarterAlerts(lat, lon, env) {
+  const budget = makeBudget();
   const cfg = driveSmarterConfig(env || {});
   if (!cfg.configured) {
     throw new DriveSmarterError("DriveSmarter is not configured", "drivesmarter_not_configured");
@@ -2156,11 +2372,40 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
   scoutsUrl.searchParams.set("rad", String(cfg.rad));
   scoutsUrl.searchParams.set("deviceName", cfg.deviceName);
 
-  const [alertsData, scoutsData] = await dsGetBoth([alertsUrl.toString(), scoutsUrl.toString()], cfg);
-  const liveItems = dsItems(alertsData);
-  const scoutItems = dsItems(scoutsData);
+  const defenderUrl = new URL(DRIVESMARTER_ALERTS_BASE + "/defender");
+  defenderUrl.searchParams.set("lat", lat.toFixed(5));
+  defenderUrl.searchParams.set("lon", lon.toFixed(5));
+  defenderUrl.searchParams.set("rad", String(Math.max(5, cfg.rad)));
+  defenderUrl.searchParams.set("deviceName", cfg.deviceName);
+
+  const results = await dsGetMany(
+    [alertsUrl.toString(), scoutsUrl.toString(), defenderUrl.toString()],
+    cfg,
+    budget
+  );
+  const alertsResult = results[0];
+  const scoutsResult = results[1];
+  const defenderResult = results[2];
+  if (alertsResult.err) throw alertsResult.err;
+  if (scoutsResult.err) throw scoutsResult.err;
+  if (!alertsResult.res.ok) throw dsResultError(alertsResult);
+  if (!scoutsResult.res.ok) throw dsResultError(scoutsResult);
+
+  const liveItems = dsItems(alertsResult.data);
+  const scoutItems = dsItems(scoutsResult.data);
   if (!liveItems || !scoutItems) {
     throw new DriveSmarterError("DriveSmarter returned an unexpected response", "upstream");
+  }
+
+  const warnings = [];
+  let defenderItems = null;
+  if (defenderResult.err) {
+    warnings.push("Defender database unavailable");
+  } else if (defenderResult.res.ok) {
+    defenderItems = dsItems(defenderResult.data);
+    if (!defenderItems) warnings.push("Defender database returned an unexpected response");
+  } else {
+    warnings.push("Defender database unavailable (HTTP " + defenderResult.res.status + ")");
   }
 
   const now = Date.now();
@@ -2176,17 +2421,42 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
 
   const deduped = dedupeDriveSmarter(mapped).filter((a) => haversineMi(lat, lon, a.lat, a.lon) <= RADIUS_MI + 0.01);
   deduped.sort((a, b) => b.observedAt - a.observedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const trimmed = deduped.slice(0, MAX_ALERTS);
+  const liveTrimmed = deduped.slice(0, MAX_ALERTS);
+
+  const defenderMapped = [];
+  if (defenderItems) {
+    const seen = new Set();
+    for (const item of defenderItems) {
+      for (const a of mapDriveSmarterDefender(item, now)) {
+        if (seen.has(a.id)) continue;
+        if (haversineMi(lat, lon, a.lat, a.lon) > RADIUS_MI + 0.01) continue;
+        seen.add(a.id);
+        defenderMapped.push(a);
+      }
+    }
+  }
+  defenderMapped.sort((a, b) =>
+    haversineMi(lat, lon, a.lat, a.lon) - haversineMi(lat, lon, b.lat, b.lon) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+  const defenderTrimmed = defenderMapped.slice(0, DRIVESMARTER_DEFENDER_MAX);
+
+  const combined = liveTrimmed.concat(defenderTrimmed);
   const out = {
-    alerts: trimmed.map(driveSmarterToApi),
-    total: deduped.length,
+    alerts: combined.map(driveSmarterToApi),
+    total: deduped.length + defenderMapped.length,
+    live: liveTrimmed.length,
+    defender: defenderTrimmed.length,
+    defenderAvailable: Boolean(defenderItems),
     mode: "snapshot",
     source: "drive-smarter",
-    sourceLabel: "Drive Smarter community",
+    sourceLabel: "Drive Smarter community + Defender Database",
     radiusMi: RADIUS_MI,
     center: { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 },
   };
-  if (trimmed.length < deduped.length) out.dropped = deduped.length - trimmed.length;
+  const dropped = (deduped.length - liveTrimmed.length) + (defenderMapped.length - defenderTrimmed.length);
+  if (dropped > 0) out.dropped = dropped;
+  if (warnings.length) out.warnings = warnings;
   return out;
 }
 
