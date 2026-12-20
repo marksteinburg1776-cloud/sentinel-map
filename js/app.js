@@ -368,7 +368,7 @@
       return;
     }
     const moved = S.lastFetchCenter
-      ? hav(S.lastFetchCenter.lat, S.lastFetchCenter.lon, S.pos.lat, S.pos.lon) / MI
+      ? hav(S.lastFetchCenter.lat, S.lastFetchCenter.lon, S.pos.lat, S.pos.lon) / 1.609344
       : Infinity;
     if (S.fetching) {
       if (force || moved > 2) {
@@ -552,7 +552,7 @@
     if (!WORKER_URL || !center) { updateSourceStatus(); return; }
     if (S.gmaps.fetching) {
       const cur = S.gmaps.center;
-      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / 1.609344 : Infinity;
       if (moved > 0.75) {
         gmapsRequest++;
         if (gmapsController) gmapsController.abort();
@@ -609,7 +609,7 @@
     if (!WORKER_URL || !center) { updateSourceStatus(); return; }
     if (S.apple.fetching) {
       const cur = S.apple.center;
-      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / 1.609344 : Infinity;
       if (moved > 0.75) {
         appleRequest++;
         if (appleController) appleController.abort();
@@ -671,7 +671,7 @@
     const d = S.ds;
     if (d.fetching) {
       const cur = d.center;
-      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / 1.609344 : Infinity;
       if (moved > 0.75) {
         dsRequest++;
         if (dsController) dsController.abort();
@@ -729,7 +729,7 @@
     const now = Date.now();
     if (f.fetching) {
       const cur = f.center;
-      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / MI : Infinity;
+      const moved = cur ? hav(cur.lat, cur.lon, center.lat, center.lon) / 1.609344 : Infinity;
       if (moved > 2) {
         flightsRequest++;
         if (flightsController) flightsController.abort();
@@ -739,7 +739,7 @@
         return;
       }
     }
-    const movedSince = f.center ? hav(f.center.lat, f.center.lon, center.lat, center.lon) / MI : Infinity;
+    const movedSince = f.center ? hav(f.center.lat, f.center.lon, center.lat, center.lon) / 1.609344 : Infinity;
     if (f.at && !f.error && now - f.at < FLIGHT_REFRESH_MS - 5000 && movedSince < 1) return;
     if (!f.at && f.lastAttempt && now - f.lastAttempt < 10000) return;
     const reqId = ++flightsRequest;
@@ -1061,9 +1061,9 @@
     for (const a of list) {
       const cat = trafficCategory(a);
       const twin = kept.some((k) => {
-        if (k.cls === a.cls && k.sub === a.sub) return hav(k.lat, k.lon, a.lat, a.lon) < 0.25;
+        if (k.cls === a.cls && k.sub === a.sub) return hav(k.lat, k.lon, a.lat, a.lon) < 0.25 * 1.609344;
         if (a.src === "applemaps" && k.src !== "applemaps" && cat && trafficCategory(k) === cat) {
-          return hav(k.lat, k.lon, a.lat, a.lon) < 0.22;
+          return hav(k.lat, k.lon, a.lat, a.lon) < 0.22 * 1.609344;
         }
         return false;
       });
@@ -1151,7 +1151,7 @@
     const cands = alertItems().filter((a) => {
       if (!bounds.contains([a.lat, a.lon])) return false;
       if (!S.pos || a.kind === "flight") return true;
-      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= FETCH_RADIUS_MI * MI;
+      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= FETCH_RADIUS_MI * 1.609344;
     });
     cands.sort((a, b) => {
       const pa = prio(a), pb = prio(b);
@@ -1463,7 +1463,7 @@
       if (a.kind !== "police") continue;
       const key = pillKey(a);
       if (alertedPolice.has(key)) continue;
-      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
       if (dist > POLICE_ALERT_MI) continue;
       alertedPolice.add(key);
       fresh.push({ a, dist });
@@ -1493,7 +1493,7 @@
       if (a.kind !== "traffic") continue;
       const key = pillKey(a);
       if (alertedTraffic.has(key)) continue;
-      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
       if (dist > OTHER_ALERT_MI) continue;
       alertedTraffic.add(key);
       fresh.push({ a, dist });
@@ -1523,7 +1523,7 @@
       if (a.kind !== "flight") continue;
       const key = String(a.hex || a.id || "").toLowerCase();
       if (!key || alertedFlights.has(key)) continue;
-      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
       if (dist > FLIGHT_ALERT_MI + 0.1) continue;
       alertedFlights.add(key);
       fresh.push({ a, dist });
@@ -1557,7 +1557,7 @@
       if (a.kind !== "radar" && a.kind !== "laser") continue;
       const key = pillKey(a);
       if (alertedEnforcement.has(key)) continue;
-      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / MI;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
       if (dist > OTHER_ALERT_MI) continue;
       alertedEnforcement.add(key);
       fresh.push({ a, dist });
