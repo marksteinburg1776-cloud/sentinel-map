@@ -131,7 +131,6 @@
     camsError: false,
     pos: null,
     follow: true,
-    armSetLoc: false,
     source: SOURCES.includes(savedSrc) ? savedSrc : "trafficjson",
     radiusMi: savedRadius === 3 ? 3 : FETCH_RADIUS_MI,
     night: localStorage.getItem(STORE + "night") !== "day",
@@ -212,11 +211,6 @@
   const notExpired = (a) => !(a && a.expiresAt && a.expiresAt <= Date.now());
 
   const titleFor = (a) => {
-    if (a.src === "v1g2") {
-      const band = String(a.band || "");
-      const freq = band.toLowerCase() === "laser" ? "" : " " + v1FreqGhz(a.freqMhz);
-      return "V1G2 " + v1BandShort(band) + freq;
-    }
     if (a.kind === "flight") {
       const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
       return "Suspicious aircraft" + (name ? " · " + name : "");
@@ -320,7 +314,6 @@
       S.pos = { lat: Number(url.get("lat")), lon: Number(url.get("lon")), acc: null, src: "url" };
     }
 
-    map.on("click", onMapClick);
     map.on("moveend zoomend", () => {
       scheduleCameraRefresh();
       scheduleAlertRefresh();
@@ -354,17 +347,6 @@
   function setBaseLayerTheme() {
     document.body.classList.toggle("day", !S.night);
     $("btnNight").classList.toggle("on", !S.night);
-  }
-
-  function onMapClick(e) {
-    if (S.armSetLoc) {
-      S.armSetLoc = false;
-      $("btnSetLoc").classList.remove("on");
-      setPosition(e.latlng.lat, e.latlng.lng, null, "manual");
-      S.follow = false;
-      toast("Location set.");
-      return;
-    }
   }
 
   function setPosition(lat, lon, accuracy, source) {
@@ -483,8 +465,6 @@
     if (S.demo) {
       clearInterval(S.demo);
       S.demo = null;
-      $("btnDemo").classList.remove("on");
-      $("btnDemo").textContent = "Demo drive";
       toast("Demo off.");
       return;
     }
@@ -494,8 +474,6 @@
     }
     S.follow = true;
     S.demoAngle = 0;
-    $("btnDemo").classList.add("on");
-    $("btnDemo").textContent = "Stop demo";
     toast("Demo on.");
     S.demo = setInterval(() => {
       if (!S.pos) return;
@@ -1057,7 +1035,6 @@
     html += gmapsChip();
     html += appleChip();
     html += dsChip();
-    html += v1Chip();
     html += flightsChip();
     if (S.layers.speed || S.layers.red) {
       if (S.cams && S.cams.cams) {
@@ -1115,7 +1092,7 @@
   // The Orange Pi publishes the Valentine One Gen 2 state as a retained MQTT
   // message (and also tries the Worker /v1 ingest). The page subscribes over
   // WebSocket for instant updates and keeps polling /v1/live as a fallback;
-  // whichever source is fresher feeds the detector HUD, pins and pills.
+  // whichever source is fresher feeds the detector HUD panel.
 
   function v1Current() {
     const v = S.v1;
@@ -1134,13 +1111,6 @@
     if (v.mqtt) return { st: v.mqtt, fresh: false, stale: true, at: v.mqttAt, source: "mqtt" };
     if (d && d.live) return { st: d.live, fresh: false, stale: true, at: v.at, source: "worker" };
     return null;
-  }
-
-  function v1FreshState() {
-    if (!S.layers.v1) return null;
-    const cur = v1Current();
-    if (!cur) return null;
-    return { st: cur.st, stale: cur.stale, live: cur.fresh };
   }
 
   function v1DirText(dir) {
@@ -1183,60 +1153,6 @@
     return html + "</span>";
   }
 
-  function v1ThreatPos(t, index) {
-    if (!S.pos) return null;
-    const dir = String(t.d || "").toLowerCase();
-    const base = dir === "front" ? 0 : dir === "side" ? 90 : dir === "rear" ? 180 : 35;
-    const i = Math.max(0, Math.round(Number(index) || 0));
-    const spread = i === 0 ? 0 : (i % 2 ? 1 : -1) * (22 + Math.floor(i / 2) * 18);
-    const ang = ((base + spread) * Math.PI) / 180;
-    const r = 0.0019 + Math.min(4, i) * 0.00035;
-    const lat = S.pos.lat + r * Math.cos(ang);
-    const lon = S.pos.lon + (r * Math.sin(ang)) / Math.max(0.25, Math.cos((S.pos.lat * Math.PI) / 180));
-    return { lat, lon };
-  }
-
-  function v1Items() {
-    if (!S.layers.v1 || !S.pos) return [];
-    const st = v1FreshState();
-    if (!st || !st.live || !Array.isArray(st.st.threats)) return [];
-    const out = [];
-    const seen = new Map();
-    st.st.threats.forEach((t, i) => {
-      if (!t || !t.b) return;
-      const band = String(t.b);
-      const keyBase = (band + ":" + (Number(t.f) || 0) + ":" + String(t.d || "")).toLowerCase();
-      const n = (seen.get(keyBase) || 0) + 1;
-      seen.set(keyBase, n);
-      const p = v1ThreatPos(t, i);
-      if (!p) return;
-      const isLaser = band.toLowerCase() === "laser";
-      const now = Date.now();
-      out.push({
-        kind: isLaser ? "laser" : "radar",
-        src: "v1g2",
-        id: "v1g2:" + keyBase + (n > 1 ? "#" + n : ""),
-        sub: isLaser ? "LASER" : band.toUpperCase() + "_BAND",
-        lat: p.lat,
-        lon: p.lon,
-        t: now,
-        fa: now,
-        band,
-        freqMhz: Number(t.f) || 0,
-        fs: Math.max(0, Math.min(8, Number(t.fs) || 0)),
-        rs: Math.max(0, Math.min(8, Number(t.rs) || 0)),
-        dir: String(t.d || ""),
-        prio: !!t.p,
-        idx: i,
-        device: st.st.v1 || "",
-        v1mode: Number(st.st.mode) || 1,
-        v1muted: !!st.st.muted,
-        v1voltage: Number(st.st.voltage) || 0,
-      });
-    });
-    return out;
-  }
-
   function updateV1Panel() {
     const panel = $("v1Panel");
     if (!panel) return;
@@ -1261,15 +1177,16 @@
     let body = "";
     if (!fresh || !top) {
       let line = "";
-      if (!st.connected) line = "Waiting for V1G2 Bluetooth link";
-      else if (stale) line = "No heartbeat from the Pi";
+      if (stale) line = "";
+      else if (!st.connected) line = "Waiting for V1G2...";
       else if (st.demo) line = "Simulator is running on the Pi";
-      else line = "Connected " + (st.v1 ? "to " + esc(st.v1) : "") + " - no alerts";
+      else line = "Connected - no alerts";
+      const subLine = line ? '<div class="v1-standby-sub">' + esc(line) + "</div>" : "";
       body =
         '<div class="v1-main v1-standby">' +
         '<div class="v1-arrow" data-dir="none"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-width="1.5"/></svg></div>' +
-        '<div class="v1-readout"><div class="v1-standby-title">' + (stale ? "OFFLINE" : st.connected ? "STANDBY" : "SEARCHING") + '</div>' +
-        '<div class="v1-standby-sub">' + esc(line) + "</div></div></div>";
+        '<div class="v1-readout"><div class="v1-standby-title">' + (stale ? "OFFLINE" : st.connected ? "STANDBY" : "SEARCHING") + "</div>" +
+        subLine + "</div></div>";
     } else {
       const isLaser = String(top.b || "").toLowerCase() === "laser";
       const dirKey = v1DirKey(top.d);
@@ -1312,35 +1229,12 @@
     panel.dataset.dir = top ? v1DirKey(top.d) : "none";
     panel.innerHTML =
       '<div class="v1-head"><span class="v1-brand">V1G2</span>' +
-      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span>" +
-      '<span class="v1-device">' + esc(st.v1 || (fresh ? "Valentine One" : "")) + "</span></div>" +
+      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span></div>" +
       body;
-  }
-
-  function v1Chip() {
-    if (!S.layers.v1) return "";
-    const cur = v1Current();
-    if (!cur || !cur.st) return sourceChip("off", "V1G2", "no Pi data yet", "v1g2");
-    const st = cur.st;
-    if (cur.stale) {
-      const age = cur.at ? ageShort(Date.now() - cur.at) : "unknown";
-      return sourceChip("off", "V1G2", "Pi offline - last " + age, "v1g2");
-    }
-    if (!st.connected) return sourceChip("warn", "V1G2", "searching for detector", "v1g2");
-    if (st.demo) return sourceChip("warn", "V1G2", "simulator running", "v1g2");
-    const n = Array.isArray(st.threats) ? st.threats.length : 0;
-    let desc = n ? n + (n === 1 ? " alert" : " alerts") : "connected - standby";
-    if (st.muted) desc += " - muted";
-    return sourceChip("ok", "V1G2", desc, "v1g2");
   }
 
   function v1Changed() {
     updateV1Panel();
-    updateSourceStatus();
-    if (map && alertLayer) {
-      rebuildAlerts();
-      updatePills(false);
-    }
   }
 
   function v1Refresh() {
@@ -1638,7 +1532,6 @@
   }
 
   function itemSource(a) {
-    if (a.src === "v1g2") return "V1G2 live";
     if (a.src === "drivesmarter") {
       return a.database === "defender" ? "Defender Database" : "Drive Smarter community";
     }
@@ -1667,7 +1560,6 @@
     if (a.kind === "camera" && a.database === "defender") {
       cls += " def " + (a.pin === "red" ? "red" : a.pin === "air" ? "air" : a.pin === "hov" ? "hov" : "speed");
     }
-    if (a.src === "v1g2") cls += " v1g2 band-" + v1BandKey(a.band) + (a.prio ? " pulse" : "");
     return L.divIcon({
       className: "",
       html: '<div class="pin ' + cls + '">' + (PIN_SVG[a.kind] || PIN_SVG.camera) + "</div>",
@@ -1680,7 +1572,6 @@
   function alertItems() {
     const list = [];
     list.push(...flightItems());
-    if (S.layers.v1) list.push(...v1Items());
     if (S.layers.police) list.push(...policeItems());
     if (S.layers.ds) {
       list.push(...driveSmarterItems());
@@ -1692,7 +1583,6 @@
   }
 
   function kindRank(a) {
-    if (a.src === "v1g2") return 0.5;
     if (a.kind === "flight") return 0;
     if (a.kind === "police") return 1;
     if (a.kind === "radar" || a.kind === "laser") return 2;
@@ -1759,23 +1649,6 @@
   function showItem(a) {
     const dist = S.pos ? hav(S.pos.lat, S.pos.lon, a.lat, a.lon) : null;
     let html;
-    if (a.src === "v1g2") {
-      const laser = String(a.band || "").toLowerCase() === "laser";
-      const dir = v1DirText(a.dir) || "UNKNOWN";
-      const bar = (n) => Math.max(0, Math.min(8, Math.round(Number(n) || 0)));
-      html = '<div class="popup v1-popup"><b>V1G2 live — ' +
-        esc(v1BandShort(a.band)) + (laser ? "" : " " + esc(v1FreqGhz(a.freqMhz)) + " GHz") + "</b><br>" +
-        "Direction: " + dir + (a.prio ? " · PRIORITY" : "") +
-        "<br>Signal: front " + bar(a.fs) + "/8 · rear " + bar(a.rs) + "/8" +
-        "<br>Mode: " + esc(v1ModeText(a.v1mode)) + (a.v1muted ? " · MUTED" : "") +
-        (a.device ? "<br>Detector: " + esc(a.device) : "") +
-        "<br><small>Live from the Pi — " + ageText(a.t) + "</small></div>";
-      L.popup({ closeButton: true, autoPan: true })
-        .setLatLng([a.lat, a.lon])
-        .setContent(html)
-        .openOn(map);
-      return;
-    }
     if (a.kind === "flight") {
       const extra = [];
       if (a.operator) extra.push(esc(a.operator));
@@ -1923,8 +1796,7 @@
     const el = document.createElement("div");
     const kindClass = a.kind === "camera" ? "cam" : a.kind;
     el.className = "pill " + kindClass + " pill-new" +
-      (a.kind === "camera" && a.database === "defender" && a.pin === "red" ? " red" : "") +
-      (a.src === "v1g2" ? " v1g2 band-" + v1BandKey(a.band) : "");
+      (a.kind === "camera" && a.database === "defender" && a.pin === "red" ? " red" : "");
     setTimeout(() => el.classList.remove("pill-new"), 240);
     el.innerHTML =
       '<div class="pill-arrow"><svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -1948,7 +1820,6 @@
     const nowIn = new Set();
     const items = [];
     items.push(...flightItems());
-    if (S.layers.v1) items.push(...v1Items());
     if (S.layers.police) items.push(...policeItems());
     if (S.layers.ds) {
       items.push(...driveSmarterItems().filter(pillBandAllowed));
@@ -1983,10 +1854,8 @@
     let policeCount = 0;
     let trafficCount = 0;
     let cameraCount = 0;
-    let v1Count = 0;
     for (const a of nearby) {
-      if (a.src === "v1g2" && v1Count < 4) { shown.push(a); v1Count++; }
-      else if (a.kind === "flight" && flightCount < 4) { shown.push(a); flightCount++; }
+      if (a.kind === "flight" && flightCount < 4) { shown.push(a); flightCount++; }
       else if (a.kind === "police" && policeCount < 8) { shown.push(a); policeCount++; }
       else if ((a.kind === "traffic" || a.kind === "radar" || a.kind === "laser") && trafficCount < 5) { shown.push(a); trafficCount++; }
       else if (a.kind === "camera" && a.database === "defender" && cameraCount < 2) { shown.push(a); cameraCount++; }
@@ -2014,20 +1883,7 @@
       el.querySelector(".pill-arrow svg").style.transform = "rotate(" + Math.round(bearing) + "deg)";
       el.querySelector(".badge").textContent = itemSource(a);
       el.querySelector(".age").textContent = isFixedCam ? "fixed" : ageText(a.t);
-      if (a.src === "v1g2") {
-        const laser = String(a.band || "").toLowerCase() === "laser";
-        const dir = v1DirKey(a.dir);
-        const rot = dir === "front" ? 0 : dir === "side" ? 90 : dir === "rear" ? 180 : 0;
-        el.querySelector(".pill-arrow svg").style.transform = "rotate(" + rot + "deg)";
-        el.querySelector(".badge").textContent = "V1G2 live";
-        el.querySelector(".age").textContent = a.prio ? "priority" : "live";
-        el.querySelector(".pill-title").textContent =
-          v1BandShort(a.band) + (laser ? "" : " " + v1FreqGhz(a.freqMhz) + " GHz");
-        el.querySelector(".thumbs").innerHTML =
-          "<strong>" + Math.max(Number(a.fs) || 0, Number(a.rs) || 0) + " bars</strong>";
-        const dirText = v1DirText(a.dir) || "unknown";
-        el.querySelector(".street").textContent = " · " + dirText + " · " + v1ModeText(a.v1mode);
-      } else if (a.kind === "flight") {
+      if (a.kind === "flight") {
         const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
         el.querySelector(".pill-title").innerHTML = "Suspicious aircraft" +
           (name ? ' <span class="sub">' + esc(name) + "</span>" : "");
@@ -2071,13 +1927,8 @@
         const street = el.querySelector(".street");
         street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
       }
-      if (a.src === "v1g2") {
-        el.querySelector(".pill-dist").textContent = "at car";
-        el.classList.remove("pill-stale");
-      } else {
-        el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
-        el.classList.toggle("pill-stale", !isFixedCam && Date.now() - (a.fa || a.t) > 45 * 60000);
-      }
+      el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
+      el.classList.toggle("pill-stale", !isFixedCam && Date.now() - (a.fa || a.t) > 45 * 60000);
     }
 
     // Keep DOM order matching nearest-first order, but only move nodes that
@@ -2219,7 +2070,6 @@
     if (!S.pos) return;
     const fresh = [];
     for (const a of shown) {
-      if (a.src === "v1g2") continue;
       if (a.kind !== "radar" && a.kind !== "laser") continue;
       const key = pillKey(a);
       if (alertedEnforcement.has(key)) continue;
@@ -2433,12 +2283,6 @@
       }
       startGPS(false);
     };
-    $("btnSetLoc").onclick = () => {
-      S.armSetLoc = !S.armSetLoc;
-      $("btnSetLoc").classList.toggle("on", S.armSetLoc);
-      toast(S.armSetLoc ? "Tap the map to place yourself." : "Cancelled.");
-    };
-    $("btnDemo").onclick = toggleDemo;
     $("btnNight").onclick = () => {
       S.night = !S.night;
       store("night", S.night ? "night" : "day");
