@@ -136,7 +136,7 @@
       ds: localStorage.getItem(STORE + "l.ds") !== "0",
     },
     sound: localStorage.getItem(STORE + "sound") !== "0",
-    voice: localStorage.getItem(STORE + "voice") === "1",
+    voice: localStorage.getItem(STORE + "voice") !== "0",
     demo: null,
     demoAngle: 0,
   };
@@ -1095,6 +1095,16 @@
     return Array.from(seen.values());
   }
 
+  // Alert pill band filter: X band is hidden completely; K band only shows
+  // once at least two sources have confirmed the alert (Ka/laser pass through).
+  function pillBandAllowed(a) {
+    if (!a || a.kind !== "radar") return true;
+    const sub = String(a.sub || "").toUpperCase();
+    if (sub === "X_BAND") return false;
+    if (sub === "K_BAND") return Math.round(Number(a.confirmations) || 0) >= 2;
+    return true;
+  }
+
   function driveSmarterItems() {
     const alerts = S.ds && S.ds.data && Array.isArray(S.ds.data.alerts) ? S.ds.data.alerts : [];
     const seen = new Map();
@@ -1452,7 +1462,7 @@
     items.push(...flightItems());
     if (S.layers.police) items.push(...policeItems());
     if (S.layers.ds) {
-      items.push(...driveSmarterItems());
+      items.push(...driveSmarterItems().filter(pillBandAllowed));
       items.push(...defenderItems());
     }
     if (S.layers.traffic) items.push(...trafficItems());
