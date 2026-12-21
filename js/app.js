@@ -14,6 +14,15 @@
   const V1_MQTT_TOPIC = String((window.SENTINEL_CONFIG && window.SENTINEL_CONFIG.v1MqttTopic) || "");
   const V1_STALE_MS = 9000;
   const V1_RETAINED_GRACE_MS = 4500;
+  const V1_LOCKOUT_TOPIC = V1_MQTT_TOPIC ? V1_MQTT_TOPIC + "/lockouts" : "";
+  const V1_POS_TOPIC = V1_MQTT_TOPIC ? V1_MQTT_TOPIC + "/pos" : "";
+  const LOCKOUT_STORE = "lockouts.v1";
+  const LOCKOUT_FREQ_MHZ = 8;
+  const LOCKOUT_RADIUS_M = 150;
+  const LOCKOUT_LEAVE_M = 210;
+  const LOCKOUT_VISITS = 3;
+  const LOCKOUT_MAX = 300;
+  const LOCKOUT_POS_PUBLISH_MS = 2500;
   const MI = 1609.344;
   const FETCH_RADIUS_MI = 5;
   const POLICE_ALERT_MI = 3;
@@ -124,7 +133,7 @@
     apple: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
     ds: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
 
-    v1: { data: null, at: 0, error: null, lastRaw: "", mqtt: null, mqttAt: 0, lastView: "", httpUnsupported: false },
+    v1: { data: null, at: 0, error: null, lastRaw: "", mqtt: null, mqttAt: 0, mqttLive: null, mqttLiveAt: 0, lastView: "", httpUnsupported: false },
     flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0, retryTimer: null, retryDelay: 0 },
     cams: null,
     camsAt: 0,
@@ -370,6 +379,8 @@
     updatePills(true);
     updateCounts();
     runCollision();
+    lockoutObservePosition(lat, lon);
+    lockoutPublishPosition(false);
     schedulePositionFetch(source === "manual");
   }
 
@@ -1283,6 +1294,25 @@
     return out;
   }
 
+  function v1MqttPublish(topic, payload, retain) {
+    const ws = v1MqttWs;
+    if (!ws || ws.readyState !== 1 || !topic) return false;
+    const tb = new TextEncoder().encode(String(topic));
+    const pb = new TextEncoder().encode(String(payload));
+    if (tb.length > 65535) return false;
+    const body = new Uint8Array(2 + tb.length + pb.length);
+    body[0] = tb.length >> 8;
+    body[1] = tb.length & 255;
+    body.set(tb, 2);
+    body.set(pb, 2 + tb.length);
+    try {
+      ws.send(v1MqttPacket(retain ? 0x31 : 0x30, body));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function scheduleV1MqttRetry() {
     if (v1MqttRetryTimer) return;
     v1MqttTries++;
@@ -1312,7 +1342,169 @@
       S.v1.mqtt = st;
     }
     S.v1.mqttAt = at;
+    if (!retained) {
+      S.v1.mqttLive = st;
+      S.v1.mqttLiveAt = now;
+      lockoutObserve(st);
+    }
     v1Refresh();
+  }
+
+  // ------------------------------------------- K-band auto lockouts (web) ---
+  // A K-band false is learned when three distinct visits to the same area
+  // (within LOCKOUT_RADIUS_M of the cluster centre) each see a K-band alert
+  // within +/- LOCKOUT_FREQ_MHZ of the original frequency. Leaving the area
+  // re-arms the visit counter. Locked areas are published to the Orange Pi
+  // over MQTT (retained), and the current position is published live so the
+  // Pi can mute only the matching signal locally.
+
+  let lockoutUnits = null;
+  let lockoutLastPosPub = 0;
+
+  function lockoutLoad() {
+    if (lockoutUnits) return lockoutUnits;
+    lockoutUnits = [];
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORE + LOCKOUT_STORE) || "[]");
+      if (Array.isArray(raw)) {
+        for (const u of raw) {
+          if (!u || !isFinite(Number(u.lat)) || !isFinite(Number(u.lon)) || !(Number(u.f) > 0)) continue;
+          lockoutUnits.push({
+            id: String(u.id || ("lo-" + lockoutUnits.length)),
+            lat: Number(u.lat),
+            lon: Number(u.lon),
+            f: Math.round(Number(u.f)),
+            r: Number(u.r) > 0 ? Number(u.r) : LOCKOUT_RADIUS_M,
+            visits: Math.max(1, Math.round(Number(u.visits) || 1)),
+            locked: !!u.locked,
+            away: !!u.away,
+            createdAt: Number(u.createdAt) || Date.now(),
+          });
+        }
+      }
+    } catch (e) {
+      lockoutUnits = [];
+    }
+    return lockoutUnits;
+  }
+
+  function lockoutSave() {
+    try {
+      localStorage.setItem(STORE + LOCKOUT_STORE, JSON.stringify(lockoutUnits || []));
+    } catch (e) {  }
+  }
+
+  function lockoutDistanceM(u, lat, lon) {
+    return hav(u.lat, u.lon, lat, lon) * 1000;
+  }
+
+  function lockoutObservePosition(lat, lon) {
+    const units = lockoutLoad();
+    if (!units.length) return;
+    let changed = false;
+    for (const u of units) {
+      if (!u.away && lockoutDistanceM(u, lat, lon) > Math.max(u.r, LOCKOUT_RADIUS_M) + (LOCKOUT_LEAVE_M - LOCKOUT_RADIUS_M)) {
+        u.away = true;
+        changed = true;
+      }
+    }
+    if (changed) lockoutSave();
+  }
+
+  function lockoutObserve(st) {
+    if (!st || !st.connected || st.demo || !S.pos) return;
+    if (!Array.isArray(st.threats) || !st.threats.length) return;
+    const kThreats = st.threats.filter((t) => t && String(t.b || "").toUpperCase() === "K" && Number(t.f) > 0);
+    if (!kThreats.length) return;
+
+    const units = lockoutLoad();
+    const touched = new Set();
+    const now = Date.now();
+    let changed = false;
+    let lockedNew = false;
+
+    for (const t of kThreats) {
+      const f = Math.round(Number(t.f));
+      if (!f) continue;
+      let best = null;
+      let bestD = Infinity;
+      for (const u of units) {
+        if (Math.abs(f - u.f) > LOCKOUT_FREQ_MHZ) continue;
+        const d = lockoutDistanceM(u, S.pos.lat, S.pos.lon);
+        if (d <= Math.max(u.r, LOCKOUT_RADIUS_M) && d < bestD) {
+          best = u;
+          bestD = d;
+        }
+      }
+      if (!best) {
+        best = {
+          id: "lo-" + now.toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36),
+          lat: S.pos.lat,
+          lon: S.pos.lon,
+          f,
+          r: LOCKOUT_RADIUS_M,
+          visits: 1,
+          locked: false,
+          away: false,
+          createdAt: now,
+        };
+        units.push(best);
+        touched.add(best.id);
+        changed = true;
+        continue;
+      }
+      if (touched.has(best.id)) continue;
+      touched.add(best.id);
+      if (best.away) {
+        const prev = Math.max(1, best.visits);
+        best.visits = prev + 1;
+        best.lat = (best.lat * prev + S.pos.lat) / best.visits;
+        best.lon = (best.lon * prev + S.pos.lon) / best.visits;
+        best.away = false;
+        changed = true;
+        if (!best.locked && best.visits >= LOCKOUT_VISITS) {
+          best.locked = true;
+          lockedNew = true;
+        }
+      }
+    }
+
+    if (units.length > LOCKOUT_MAX) {
+      units.sort((a, b) => (a.locked === b.locked ? a.createdAt - b.createdAt : a.locked ? -1 : 1));
+      lockoutUnits = units.slice(0, LOCKOUT_MAX);
+      changed = true;
+    }
+    if (changed) lockoutSave();
+    if (changed || lockedNew) {
+      if (lockedNew) lockoutPublishLockouts();
+    }
+  }
+
+  function lockoutPublishLockouts() {
+    if (!V1_LOCKOUT_TOPIC) return false;
+    const list = lockoutLoad().filter((u) => u.locked).map((u) => ({
+      id: u.id,
+      lat: Number(u.lat.toFixed(6)),
+      lon: Number(u.lon.toFixed(6)),
+      f: Math.round(u.f),
+      r: Math.round(u.r),
+      hits: u.visits,
+    }));
+    return v1MqttPublish(V1_LOCKOUT_TOPIC, JSON.stringify({ v: 1, at: Date.now(), lockouts: list }), true);
+  }
+
+  function lockoutPublishPosition(force) {
+    if (!V1_POS_TOPIC || !S.pos) return false;
+    const now = Date.now();
+    if (!force && now - lockoutLastPosPub < LOCKOUT_POS_PUBLISH_MS) return false;
+    const payload = JSON.stringify({
+      lat: Number(S.pos.lat.toFixed(6)),
+      lon: Number(S.pos.lon.toFixed(6)),
+      at: now,
+    });
+    if (!v1MqttPublish(V1_POS_TOPIC, payload, false)) return false;
+    lockoutLastPosPub = now;
+    return true;
   }
 
   function v1MqttConnect() {
@@ -1377,6 +1569,9 @@
           sb.set(topic, 2);
           sb[sb.length - 1] = 0;
           try { ws.send(v1MqttPacket(0x82, sb)); } catch (e) { teardown(); return; }
+          // Push the retained lockout registry and live position once online.
+          lockoutPublishLockouts();
+          lockoutPublishPosition(true);
           if (v1MqttPingTimer) clearInterval(v1MqttPingTimer);
           v1MqttPingTimer = setInterval(() => {
             if (ws.readyState === 1) {
@@ -2392,8 +2587,11 @@
       updateCoverageBanner();
       updateSourceUI();
       v1Refresh();
+      lockoutPublishPosition(false);
       if (S.pos) updatePills(false);
     }, 5000);
+
+    setInterval(lockoutPublishPosition, 2500);
   }
 
   function boot() {
