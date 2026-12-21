@@ -8,6 +8,12 @@
     (window.SENTINEL_CONFIG && window.SENTINEL_CONFIG.workerUrl) ||
     ""
   ).replace(/\/+$/, "");
+  const V1_MQTT_URLS = ((window.SENTINEL_CONFIG && window.SENTINEL_CONFIG.v1MqttUrls) || [])
+    .map((u) => String(u || "").trim())
+    .filter(Boolean);
+  const V1_MQTT_TOPIC = String((window.SENTINEL_CONFIG && window.SENTINEL_CONFIG.v1MqttTopic) || "");
+  const V1_STALE_MS = 9000;
+  const V1_RETAINED_GRACE_MS = 4500;
   const MI = 1609.344;
   const FETCH_RADIUS_MI = 5;
   const POLICE_ALERT_MI = 3;
@@ -118,7 +124,7 @@
     apple: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
     ds: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
 
-    v1: { data: null, at: 0, error: null, lastRaw: "" },
+    v1: { data: null, at: 0, error: null, lastRaw: "", mqtt: null, mqttAt: 0, lastView: "", httpUnsupported: false },
     flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0, retryTimer: null, retryDelay: 0 },
     cams: null,
     camsAt: 0,
@@ -1106,14 +1112,35 @@
   }
 
   // ------------------------------------------------------- V1G2 live feed ---
-  // The Orange Pi posts the Valentine One Gen 2 state to the Worker; every
-  // page poll reads /v1/live and mirrors it as a detector HUD, pins and pills.
+  // The Orange Pi publishes the Valentine One Gen 2 state as a retained MQTT
+  // message (and also tries the Worker /v1 ingest). The page subscribes over
+  // WebSocket for instant updates and keeps polling /v1/live as a fallback;
+  // whichever source is fresher feeds the detector HUD, pins and pills.
+
+  function v1Current() {
+    const v = S.v1;
+    const now = Date.now();
+    const mqttFresh = !!v.mqtt && now - v.mqttAt <= V1_STALE_MS;
+    const d = v.data;
+    const httpFresh = !!d && !!d.live && !d.stale;
+    if (mqttFresh) {
+      const st = v.mqtt;
+      return { st, fresh: !!st.connected && !st.demo, stale: false, at: v.mqttAt, source: "mqtt" };
+    }
+    if (httpFresh) {
+      const st = d.live;
+      return { st, fresh: !!st.connected && !st.demo, stale: false, at: v.at, source: "worker" };
+    }
+    if (v.mqtt) return { st: v.mqtt, fresh: false, stale: true, at: v.mqttAt, source: "mqtt" };
+    if (d && d.live) return { st: d.live, fresh: false, stale: true, at: v.at, source: "worker" };
+    return null;
+  }
 
   function v1FreshState() {
-    const d = S.v1 && S.v1.data;
-    const st = d && d.live;
-    if (!S.layers.v1 || !d || !st) return null;
-    return { d, st, live: !d.stale && !!st.connected && !st.demo };
+    if (!S.layers.v1) return null;
+    const cur = v1Current();
+    if (!cur) return null;
+    return { st: cur.st, stale: cur.stale, live: cur.fresh };
   }
 
   function v1DirText(dir) {
@@ -1213,14 +1240,15 @@
   function updateV1Panel() {
     const panel = $("v1Panel");
     if (!panel) return;
-    const d = S.v1 && S.v1.data;
-    const st = d && d.live;
+    const cur = S.layers.v1 ? v1Current() : null;
+    const st = cur && cur.st;
+    const stale = !!(cur && cur.stale);
     if (!S.layers.v1 || !st) {
       panel.hidden = true;
       panel.innerHTML = "";
       return;
     }
-    const fresh = !d.stale && !!st.connected && !st.demo;
+    const fresh = !!cur.fresh;
     const threats = Array.isArray(st.threats) ? st.threats : [];
     const top = threats[0] || null;
     const bandKey = top ? v1BandKey(top.b) : "none";
@@ -1228,19 +1256,19 @@
     let statusCls = "live";
     if (st.demo && st.connected) { status = "DEMO"; statusCls = "warn"; }
     if (!st.connected) { status = "SEARCHING"; statusCls = "warn"; }
-    if (d.stale) { status = "PI OFFLINE"; statusCls = "off"; }
+    if (stale) { status = "PI OFFLINE"; statusCls = "off"; }
 
     let body = "";
     if (!fresh || !top) {
       let line = "";
       if (!st.connected) line = "Waiting for V1G2 Bluetooth link";
-      else if (d.stale) line = "No heartbeat from the Pi";
+      else if (stale) line = "No heartbeat from the Pi";
       else if (st.demo) line = "Simulator is running on the Pi";
-      else line = "Connected " + (st.v1 ? "to " + esc(st.v1) : "") + " — no alerts";
+      else line = "Connected " + (st.v1 ? "to " + esc(st.v1) : "") + " - no alerts";
       body =
         '<div class="v1-main v1-standby">' +
         '<div class="v1-arrow" data-dir="none"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-width="1.5"/></svg></div>' +
-        '<div class="v1-readout"><div class="v1-standby-title">' + (d.stale ? "OFFLINE" : st.connected ? "STANDBY" : "SEARCHING") + '</div>' +
+        '<div class="v1-readout"><div class="v1-standby-title">' + (stale ? "OFFLINE" : st.connected ? "STANDBY" : "SEARCHING") + '</div>' +
         '<div class="v1-standby-sub">' + esc(line) + "</div></div></div>";
     } else {
       const isLaser = String(top.b || "").toLowerCase() === "laser";
@@ -1291,18 +1319,18 @@
 
   function v1Chip() {
     if (!S.layers.v1) return "";
-    const d = S.v1 && S.v1.data;
-    const st = d && d.live;
-    if (!st) return sourceChip("off", "V1G2", "no Pi data yet", "v1g2");
-    if (d.stale) {
-      const age = Number(st.receivedAt) ? ageShort(Date.now() - Number(st.receivedAt)) : "unknown";
-      return sourceChip("off", "V1G2", "Pi offline — last " + age, "v1g2");
+    const cur = v1Current();
+    if (!cur || !cur.st) return sourceChip("off", "V1G2", "no Pi data yet", "v1g2");
+    const st = cur.st;
+    if (cur.stale) {
+      const age = cur.at ? ageShort(Date.now() - cur.at) : "unknown";
+      return sourceChip("off", "V1G2", "Pi offline - last " + age, "v1g2");
     }
     if (!st.connected) return sourceChip("warn", "V1G2", "searching for detector", "v1g2");
     if (st.demo) return sourceChip("warn", "V1G2", "simulator running", "v1g2");
     const n = Array.isArray(st.threats) ? st.threats.length : 0;
-    let desc = n ? n + (n === 1 ? " alert" : " alerts") : "connected — standby";
-    if (st.muted) desc += " — muted";
+    let desc = n ? n + (n === 1 ? " alert" : " alerts") : "connected - standby";
+    if (st.muted) desc += " - muted";
     return sourceChip("ok", "V1G2", desc, "v1g2");
   }
 
@@ -1313,6 +1341,174 @@
       rebuildAlerts();
       updatePills(false);
     }
+  }
+
+  function v1Refresh() {
+    const cur = S.layers.v1 ? v1Current() : null;
+    const key = cur
+      ? [cur.source, cur.stale ? "1" : "0", cur.fresh ? "1" : "0", JSON.stringify(cur.st)].join("|")
+      : "";
+    if (key === S.v1.lastView) return;
+    S.v1.lastView = key;
+    v1Changed();
+  }
+
+  // ------------------------------------------------- V1G2 MQTT subscriber ---
+  // Minimal MQTT 3.1.1 client over a WebSocket: CONNECT, SUBSCRIBE (QoS 0),
+  // parse PUBLISH, and a PINGREQ every 20s. Reconnects across the fallback
+  // brokers listed in config.js.
+
+  let v1MqttWs = null;
+  let v1MqttUrlIndex = 0;
+  let v1MqttTries = 0;
+  let v1MqttRetryTimer = null;
+  let v1MqttPingTimer = null;
+
+  function v1MqttPacket(type, body) {
+    const rl = [];
+    let x = body.length;
+    do {
+      let b = x % 128;
+      x = Math.floor(x / 128);
+      if (x > 0) b |= 128;
+      rl.push(b);
+    } while (x > 0);
+    const out = new Uint8Array(1 + rl.length + body.length);
+    out[0] = type;
+    for (let i = 0; i < rl.length; i++) out[1 + i] = rl[i];
+    out.set(body, 1 + rl.length);
+    return out;
+  }
+
+  function v1MqttUtf8(str) {
+    const bytes = new TextEncoder().encode(str);
+    const out = new Uint8Array(2 + bytes.length);
+    out[0] = bytes.length >> 8;
+    out[1] = bytes.length & 255;
+    out.set(bytes, 2);
+    return out;
+  }
+
+  function scheduleV1MqttRetry() {
+    if (v1MqttRetryTimer) return;
+    v1MqttTries++;
+    v1MqttUrlIndex = (v1MqttUrlIndex + 1) % Math.max(1, V1_MQTT_URLS.length);
+    const delay = Math.min(15000, 1200 * v1MqttTries);
+    v1MqttRetryTimer = setTimeout(() => {
+      v1MqttRetryTimer = null;
+      v1MqttConnect();
+    }, delay);
+  }
+
+  function v1OnMqttState(st, retained) {
+    if (!st || typeof st !== "object") return;
+    const now = Date.now();
+    let at = retained ? now - (V1_STALE_MS - V1_RETAINED_GRACE_MS) : now;
+    // Only trust the Pi's clock for the retained snapshot delivered on
+    // subscribe (approximate age); live publishes are timed on arrival so
+    // a Pi whose clock drifted after a reboot still shows as online.
+    if (retained) {
+      const sent = Number(st.sentAt) || 0;
+      if (sent > 1700000000000) {
+        const age = now - sent;
+        if (age >= 0 && age < 60000) at = now - age;
+      }
+    }
+    if (!S.v1.mqtt || JSON.stringify(S.v1.mqtt) !== JSON.stringify(st)) {
+      S.v1.mqtt = st;
+    }
+    S.v1.mqttAt = at;
+    v1Refresh();
+  }
+
+  function v1MqttConnect() {
+    if (!V1_MQTT_TOPIC || !V1_MQTT_URLS.length || v1MqttWs) return;
+    const url = V1_MQTT_URLS[v1MqttUrlIndex % V1_MQTT_URLS.length];
+    let ws;
+    try {
+      ws = new WebSocket(url, "mqtt");
+    } catch (e) {
+      scheduleV1MqttRetry();
+      return;
+    }
+    ws.binaryType = "arraybuffer";
+    v1MqttWs = ws;
+    let buf = new Uint8Array(0);
+    const clientId = "sentinelmap-" + Math.random().toString(36).slice(2, 10);
+    const teardown = () => {
+      if (v1MqttPingTimer) { clearInterval(v1MqttPingTimer); v1MqttPingTimer = null; }
+      if (v1MqttWs === ws) {
+        v1MqttWs = null;
+        try { ws.close(); } catch (e) {  }
+        scheduleV1MqttRetry();
+      }
+    };
+    ws.onopen = () => {
+      v1MqttTries = 0;
+      const cid = new TextEncoder().encode(clientId);
+      const body = new Uint8Array(10 + 2 + cid.length);
+      body.set([0, 4, 77, 81, 84, 84, 4, 2, 0, 60], 0);
+      body[10] = cid.length >> 8;
+      body[11] = cid.length & 255;
+      body.set(cid, 12);
+      try { ws.send(v1MqttPacket(0x10, body)); } catch (e) { teardown(); }
+    };
+    ws.onmessage = (ev) => {
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const chunk = new Uint8Array(ev.data);
+      const merged = new Uint8Array(buf.length + chunk.length);
+      merged.set(buf);
+      merged.set(chunk, buf.length);
+      buf = merged;
+      while (buf.length >= 2) {
+        let mult = 1, len = 0, p = 1, b;
+        do {
+          if (p >= buf.length) return;
+          b = buf[p++];
+          len += (b & 127) * mult;
+          mult *= 128;
+          if (mult > 2097152) return;
+        } while (b & 128);
+        if (buf.length < p + len) return;
+        const header = buf[0];
+        const type = header & 0xf0;
+        const flags = header & 0x0f;
+        const body = buf.subarray(p, p + len);
+        buf = buf.slice(p + len);
+        if (type === 0x20) {
+          if (body.length < 2 || body[1] !== 0) { teardown(); return; }
+          const topic = v1MqttUtf8(V1_MQTT_TOPIC);
+          const sb = new Uint8Array(2 + topic.length + 1);
+          sb[0] = 0; sb[1] = 1;
+          sb.set(topic, 2);
+          sb[sb.length - 1] = 0;
+          try { ws.send(v1MqttPacket(0x82, sb)); } catch (e) { teardown(); return; }
+          if (v1MqttPingTimer) clearInterval(v1MqttPingTimer);
+          v1MqttPingTimer = setInterval(() => {
+            if (ws.readyState === 1) {
+              try { ws.send(new Uint8Array([0xc0, 0x00])); } catch (e) {  }
+            }
+          }, 20000);
+        } else if (type === 0x30) {
+          if (body.length < 2) continue;
+          const tl = (body[0] << 8) | body[1];
+          if (body.length < 2 + tl) continue;
+          const topic = new TextDecoder().decode(body.subarray(2, 2 + tl));
+          if (topic !== V1_MQTT_TOPIC) continue;
+          try {
+            const st = JSON.parse(new TextDecoder().decode(body.subarray(2 + tl)));
+            if (st && typeof st === "object") v1OnMqttState(st, !!(flags & 1));
+          } catch (e) {  }
+        }
+      }
+    };
+    ws.onerror = () => { teardown(); };
+    ws.onclose = () => { teardown(); };
+  }
+
+  function startV1Mqtt() {
+    if (!V1_MQTT_TOPIC || !V1_MQTT_URLS.length) return;
+    v1MqttConnect();
   }
 
   async function loadV1() {
@@ -1328,21 +1524,19 @@
       if (!res.ok || !data || !data.ok) {
         throw new Error((data && (data.message || data.error)) || ("HTTP " + res.status));
       }
-      const raw = JSON.stringify(data.live || null) + "|" + (data.stale ? "1" : "0");
-      const changed = raw !== S.v1.lastRaw;
       S.v1.data = data;
       S.v1.at = Date.now();
       S.v1.error = null;
-      if (changed) {
-        S.v1.lastRaw = raw;
-        v1Changed();
-      } else {
-        updateV1Panel();
-      }
-      delay = data.live && data.live.connected && !data.stale ? 650 : 1500;
+      // Older Worker deploys (without /v1/ingest) answer {"ok":true} with no
+      // live field; MQTT stays primary, so poll those only slowly.
+      const unsupported = !("live" in data) && !("stale" in data);
+      S.v1.httpUnsupported = unsupported;
+      v1Refresh();
+      const mqttOpen = !!v1MqttWs && v1MqttWs.readyState === 1;
+      delay = mqttOpen ? 5000 : unsupported ? 30000 : (data.live && data.live.connected && !data.stale ? 650 : 1500);
     } catch (e) {
       S.v1.error = String((e && e.message) || e);
-      updateV1Panel();
+      v1Refresh();
       delay = 2000;
     } finally {
       clearTimeout(timeout);
@@ -1354,16 +1548,17 @@
 
   function v1Poll() {
     v1Timer = null;
+    v1Refresh();
     if (document.hidden) {
-      v1Timer = setTimeout(v1Poll, 1500);
+      v1Timer = setTimeout(v1Poll, 1200);
       return;
     }
     loadV1();
   }
 
   function startV1Poll() {
-    if (!WORKER_URL) return;
-    loadV1();
+    if (WORKER_URL) loadV1();
+    startV1Mqtt();
   }
 
   // Alert pill band filter: X band is hidden completely; K band only shows
@@ -2352,6 +2547,7 @@
       updateLive();
       updateCoverageBanner();
       updateSourceUI();
+      v1Refresh();
       if (S.pos) updatePills(false);
     }, 5000);
   }
