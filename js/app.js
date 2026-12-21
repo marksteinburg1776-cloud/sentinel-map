@@ -16,6 +16,7 @@
   const V1_RETAINED_GRACE_MS = 4500;
   const V1_LOCKOUT_TOPIC = V1_MQTT_TOPIC ? V1_MQTT_TOPIC + "/lockouts" : "";
   const V1_POS_TOPIC = V1_MQTT_TOPIC ? V1_MQTT_TOPIC + "/pos" : "";
+  const V1_CMD_TOPIC = V1_MQTT_TOPIC ? V1_MQTT_TOPIC + "/cmd" : "";
   const LOCKOUT_STORE = "lockouts.v1";
   const LOCKOUT_FREQ_MHZ = 8;
   const LOCKOUT_RADIUS_M = 150;
@@ -1180,6 +1181,9 @@
     const top = threats[0] || null;
     const bandKey = top ? v1BandKey(top.b) : "none";
     const vol = Number(st.voltage) > 0 ? (Number(st.voltage) / 10).toFixed(1) + "V" : "";
+    const muteBtn = fresh && threats.length
+      ? '<button class="v1-mute-btn' + (st.muted ? " on" : "") + '" type="button" data-v1-act="mute" aria-pressed="' + (st.muted ? "true" : "false") + '">' + (st.muted ? "UNMUTE" : "MUTE") + "</button>"
+      : "";
     let status = "LIVE";
     let statusCls = "live";
     if (st.demo && st.connected) { status = "DEMO"; statusCls = "warn"; }
@@ -1240,7 +1244,7 @@
     panel.dataset.dir = top ? v1DirKey(top.d) : "none";
     panel.innerHTML =
       '<div class="v1-head"><span class="v1-brand">V1G2</span>' +
-      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span></div>" +
+      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span>" + muteBtn + "</div>" +
       body;
   }
 
@@ -1311,6 +1315,13 @@
     } catch (e) {
       return false;
     }
+  }
+
+  function v1SendMute() {
+    if (!V1_CMD_TOPIC) return false;
+    const ok = v1MqttPublish(V1_CMD_TOPIC, JSON.stringify({ cmd: "mute", action: "toggle", at: Date.now() }), false);
+    toast(ok ? "Mute command sent to V1G2." : "V1G2 link not ready - try again.");
+    return ok;
   }
 
   function scheduleV1MqttRetry() {
@@ -2494,6 +2505,17 @@
 
     $("zoomIn").onclick = () => map.zoomIn(1);
     $("zoomOut").onclick = () => map.zoomOut(1);
+
+    const v1PanelEl = $("v1Panel");
+    if (v1PanelEl) {
+      v1PanelEl.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest("[data-v1-act='mute']") : null;
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        v1SendMute();
+      });
+    }
 
     document.querySelectorAll("#sourceSeg button").forEach((b) => {
       b.onclick = () => setSource(b.dataset.src);
