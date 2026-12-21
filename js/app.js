@@ -1179,6 +1179,7 @@
     const threats = Array.isArray(st.threats) ? st.threats : [];
     const top = threats[0] || null;
     const bandKey = top ? v1BandKey(top.b) : "none";
+    const vol = Number(st.voltage) > 0 ? (Number(st.voltage) / 10).toFixed(1) + "V" : "";
     let status = "LIVE";
     let statusCls = "live";
     if (st.demo && st.connected) { status = "DEMO"; statusCls = "warn"; }
@@ -1191,7 +1192,7 @@
       if (stale) line = "";
       else if (!st.connected) line = "Waiting for V1G2...";
       else if (st.demo) line = "Simulator is running on the Pi";
-      else line = "Connected - no alerts";
+      else line = v1ModeText(st.mode) + (vol ? " - " + vol : "");
       const subLine = line ? '<div class="v1-standby-sub">' + esc(line) + "</div>" : "";
       body =
         '<div class="v1-main v1-standby">' +
@@ -1215,7 +1216,6 @@
           (Number(t.p) ? '<span class="v1-oprio">P</span>' : "") +
           v1BarsHtml(Math.max(Number(t.fs) || 0, Number(t.rs) || 0)) + "</div>";
       }).join("");
-      const vol = Number(st.voltage) > 0 ? (Number(st.voltage) / 10).toFixed(1) + "V" : "";
       body =
         '<div class="v1-main">' +
         '<div class="v1-arrow" data-dir="' + dirKey + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l7 9h-4v11h-6V11H5z" fill="currentColor"/></svg></div>' +
