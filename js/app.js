@@ -118,6 +118,7 @@
     apple: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
     ds: { data: null, at: 0, error: null, fetching: false, center: null, retryTimer: null, retryDelay: 0 },
 
+    v1: { data: null, at: 0, error: null, lastRaw: "" },
     flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0, retryTimer: null, retryDelay: 0 },
     cams: null,
     camsAt: 0,
@@ -134,6 +135,7 @@
       speed: localStorage.getItem(STORE + "l.speed") !== "0",
       red: localStorage.getItem(STORE + "l.red") !== "0",
       ds: localStorage.getItem(STORE + "l.ds") !== "0",
+      v1: localStorage.getItem(STORE + "l.v1") !== "0",
     },
     sound: localStorage.getItem(STORE + "sound") !== "0",
     voice: localStorage.getItem(STORE + "voice") !== "0",
@@ -166,6 +168,8 @@
   let feedRetryTimer = null;
   let feedRetryDelay = 0;
   let moveTimer = null;
+  let v1Timer = null;
+  let v1InFlight = false;
 
   const hav = (a, b, c, d) => {
     const R = 6371.0088;
@@ -202,6 +206,11 @@
   const notExpired = (a) => !(a && a.expiresAt && a.expiresAt <= Date.now());
 
   const titleFor = (a) => {
+    if (a.src === "v1g2") {
+      const band = String(a.band || "");
+      const freq = band.toLowerCase() === "laser" ? "" : " " + v1FreqGhz(a.freqMhz);
+      return "V1G2 " + v1BandShort(band) + freq;
+    }
     if (a.kind === "flight") {
       const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
       return "Suspicious aircraft" + (name ? " · " + name : "");
@@ -1042,6 +1051,7 @@
     html += gmapsChip();
     html += appleChip();
     html += dsChip();
+    html += v1Chip();
     html += flightsChip();
     if (S.layers.speed || S.layers.red) {
       if (S.cams && S.cams.cams) {
@@ -1093,6 +1103,267 @@
       seen.set(a.id, a);
     }
     return Array.from(seen.values());
+  }
+
+  // ------------------------------------------------------- V1G2 live feed ---
+  // The Orange Pi posts the Valentine One Gen 2 state to the Worker; every
+  // page poll reads /v1/live and mirrors it as a detector HUD, pins and pills.
+
+  function v1FreshState() {
+    const d = S.v1 && S.v1.data;
+    const st = d && d.live;
+    if (!S.layers.v1 || !d || !st) return null;
+    return { d, st, live: !d.stale && !!st.connected && !st.demo };
+  }
+
+  function v1DirText(dir) {
+    const s = String(dir || "").toLowerCase();
+    if (s === "front") return "FRONT";
+    if (s === "rear") return "REAR";
+    if (s === "side") return "SIDE";
+    return "";
+  }
+
+  function v1DirKey(dir) {
+    const s = String(dir || "").toLowerCase();
+    return s === "front" || s === "rear" || s === "side" ? s : "none";
+  }
+
+  function v1ModeText(mode) {
+    const m = Math.round(Number(mode) || 1);
+    return m === 2 ? "LOGIC" : m === 3 ? "ADV LOGIC" : "ALL BOGEYS";
+  }
+
+  function v1FreqGhz(freqMhz) {
+    const f = Number(freqMhz) || 0;
+    return f > 0 ? (f / 1000).toFixed(3) : "--.---";
+  }
+
+  function v1BandShort(band) {
+    const s = String(band || "");
+    return s.toLowerCase() === "laser" ? "LZR" : s.toUpperCase();
+  }
+
+  function v1BandKey(band) {
+    const s = String(band || "").toLowerCase();
+    return s === "ka" ? "ka" : s === "k" ? "k" : s === "x" ? "x" : s === "laser" ? "laser" : "ku";
+  }
+
+  function v1BarsHtml(value) {
+    const n = Math.max(0, Math.min(8, Math.round(Number(value) || 0)));
+    let html = '<span class="v1-bars">';
+    for (let i = 1; i <= 8; i++) html += "<i" + (i <= n ? ' class="on"' : "") + "></i>";
+    return html + "</span>";
+  }
+
+  function v1ThreatPos(t, index) {
+    if (!S.pos) return null;
+    const dir = String(t.d || "").toLowerCase();
+    const base = dir === "front" ? 0 : dir === "side" ? 90 : dir === "rear" ? 180 : 35;
+    const i = Math.max(0, Math.round(Number(index) || 0));
+    const spread = i === 0 ? 0 : (i % 2 ? 1 : -1) * (22 + Math.floor(i / 2) * 18);
+    const ang = ((base + spread) * Math.PI) / 180;
+    const r = 0.0019 + Math.min(4, i) * 0.00035;
+    const lat = S.pos.lat + r * Math.cos(ang);
+    const lon = S.pos.lon + (r * Math.sin(ang)) / Math.max(0.25, Math.cos((S.pos.lat * Math.PI) / 180));
+    return { lat, lon };
+  }
+
+  function v1Items() {
+    if (!S.layers.v1 || !S.pos) return [];
+    const st = v1FreshState();
+    if (!st || !st.live || !Array.isArray(st.st.threats)) return [];
+    const out = [];
+    const seen = new Map();
+    st.st.threats.forEach((t, i) => {
+      if (!t || !t.b) return;
+      const band = String(t.b);
+      const keyBase = (band + ":" + (Number(t.f) || 0) + ":" + String(t.d || "")).toLowerCase();
+      const n = (seen.get(keyBase) || 0) + 1;
+      seen.set(keyBase, n);
+      const p = v1ThreatPos(t, i);
+      if (!p) return;
+      const isLaser = band.toLowerCase() === "laser";
+      const now = Date.now();
+      out.push({
+        kind: isLaser ? "laser" : "radar",
+        src: "v1g2",
+        id: "v1g2:" + keyBase + (n > 1 ? "#" + n : ""),
+        sub: isLaser ? "LASER" : band.toUpperCase() + "_BAND",
+        lat: p.lat,
+        lon: p.lon,
+        t: now,
+        fa: now,
+        band,
+        freqMhz: Number(t.f) || 0,
+        fs: Math.max(0, Math.min(8, Number(t.fs) || 0)),
+        rs: Math.max(0, Math.min(8, Number(t.rs) || 0)),
+        dir: String(t.d || ""),
+        prio: !!t.p,
+        idx: i,
+        device: st.st.v1 || "",
+        v1mode: Number(st.st.mode) || 1,
+        v1muted: !!st.st.muted,
+        v1voltage: Number(st.st.voltage) || 0,
+      });
+    });
+    return out;
+  }
+
+  function updateV1Panel() {
+    const panel = $("v1Panel");
+    if (!panel) return;
+    const d = S.v1 && S.v1.data;
+    const st = d && d.live;
+    if (!S.layers.v1 || !st) {
+      panel.hidden = true;
+      panel.innerHTML = "";
+      return;
+    }
+    const fresh = !d.stale && !!st.connected && !st.demo;
+    const threats = Array.isArray(st.threats) ? st.threats : [];
+    const top = threats[0] || null;
+    const bandKey = top ? v1BandKey(top.b) : "none";
+    let status = "LIVE";
+    let statusCls = "live";
+    if (st.demo && st.connected) { status = "DEMO"; statusCls = "warn"; }
+    if (!st.connected) { status = "SEARCHING"; statusCls = "warn"; }
+    if (d.stale) { status = "PI OFFLINE"; statusCls = "off"; }
+
+    let body = "";
+    if (!fresh || !top) {
+      let line = "";
+      if (!st.connected) line = "Waiting for V1G2 Bluetooth link";
+      else if (d.stale) line = "No heartbeat from the Pi";
+      else if (st.demo) line = "Simulator is running on the Pi";
+      else line = "Connected " + (st.v1 ? "to " + esc(st.v1) : "") + " — no alerts";
+      body =
+        '<div class="v1-main v1-standby">' +
+        '<div class="v1-arrow" data-dir="none"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-width="1.5"/></svg></div>' +
+        '<div class="v1-readout"><div class="v1-standby-title">' + (d.stale ? "OFFLINE" : st.connected ? "STANDBY" : "SEARCHING") + '</div>' +
+        '<div class="v1-standby-sub">' + esc(line) + "</div></div></div>";
+    } else {
+      const isLaser = String(top.b || "").toLowerCase() === "laser";
+      const dirKey = v1DirKey(top.d);
+      const dirText = v1DirText(top.d);
+      const freqHtml = isLaser
+        ? '<span class="v1-freq-word">LASER</span>'
+        : esc(v1FreqGhz(top.f)) + "<span>GHz</span>";
+      const others = threats.slice(1, 5).map((t) => {
+        const laser = String(t.b || "").toLowerCase() === "laser";
+        const dk = v1DirKey(t.d);
+        return '<div class="v1-other" data-band="' + v1BandKey(t.b) + '">' +
+          '<span class="v1-oband">' + esc(v1BandShort(t.b)) + "</span>" +
+          '<span class="v1-ofreq">' + (laser ? "LASER" : esc(v1FreqGhz(t.f))) + "</span>" +
+          '<span class="v1-odir" data-dir="' + dk + '">' + (v1DirText(t.d) || "—") + "</span>" +
+          (Number(t.p) ? '<span class="v1-oprio">P</span>' : "") +
+          v1BarsHtml(Math.max(Number(t.fs) || 0, Number(t.rs) || 0)) + "</div>";
+      }).join("");
+      const vol = Number(st.voltage) > 0 ? (Number(st.voltage) / 10).toFixed(1) + "V" : "";
+      body =
+        '<div class="v1-main">' +
+        '<div class="v1-arrow" data-dir="' + dirKey + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l7 9h-4v11h-6V11H5z" fill="currentColor"/></svg></div>' +
+        '<div class="v1-readout">' +
+        '<div class="v1-band-row"><span class="v1-band">' + esc(v1BandShort(top.b)) + "</span>" +
+        (dirText ? '<span class="v1-dir">' + dirText + "</span>" : "") +
+        (top.p ? '<span class="v1-prio">PRIORITY</span>' : "") + "</div>" +
+        '<div class="v1-freq">' + freqHtml + "</div>" +
+        '<div class="v1-meter"><span class="v1-meter-label">F</span>' + v1BarsHtml(top.fs) +
+        '<span class="v1-meter-label">R</span>' + v1BarsHtml(top.rs) + "</div>" +
+        "</div></div>" +
+        (others ? '<div class="v1-others">' + others + "</div>" : "") +
+        '<div class="v1-foot"><span>' + esc(v1ModeText(st.mode)) + "</span><span>" +
+        (Number(st.bogey) || threats.length || 0) + (Number(st.bogey) === 1 || (!st.bogey && threats.length === 1) ? " bogey" : " bogeys") +
+        "</span>" + (st.muted ? '<span class="v1-mute">MUTED</span>' : "") +
+        (vol ? "<span>" + esc(vol) + "</span>" : "") + "</div>";
+    }
+
+    panel.hidden = false;
+    panel.className = "v1-panel" + (fresh ? " is-live" : " is-idle");
+    panel.dataset.band = bandKey;
+    panel.dataset.dir = top ? v1DirKey(top.d) : "none";
+    panel.innerHTML =
+      '<div class="v1-head"><span class="v1-brand">V1G2</span>' +
+      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span>" +
+      '<span class="v1-device">' + esc(st.v1 || (fresh ? "Valentine One" : "")) + "</span></div>" +
+      body;
+  }
+
+  function v1Chip() {
+    if (!S.layers.v1) return "";
+    const d = S.v1 && S.v1.data;
+    const st = d && d.live;
+    if (!st) return sourceChip("off", "V1G2", "no Pi data yet", "v1g2");
+    if (d.stale) {
+      const age = Number(st.receivedAt) ? ageShort(Date.now() - Number(st.receivedAt)) : "unknown";
+      return sourceChip("off", "V1G2", "Pi offline — last " + age, "v1g2");
+    }
+    if (!st.connected) return sourceChip("warn", "V1G2", "searching for detector", "v1g2");
+    if (st.demo) return sourceChip("warn", "V1G2", "simulator running", "v1g2");
+    const n = Array.isArray(st.threats) ? st.threats.length : 0;
+    let desc = n ? n + (n === 1 ? " alert" : " alerts") : "connected — standby";
+    if (st.muted) desc += " — muted";
+    return sourceChip("ok", "V1G2", desc, "v1g2");
+  }
+
+  function v1Changed() {
+    updateV1Panel();
+    updateSourceStatus();
+    if (map && alertLayer) {
+      rebuildAlerts();
+      updatePills(false);
+    }
+  }
+
+  async function loadV1() {
+    if (!WORKER_URL || v1InFlight) return;
+    v1InFlight = true;
+    let delay = 1500;
+    const ctrl = new AbortController();
+    const timeout = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const res = await fetch(WORKER_URL + "/v1/live", { cache: "no-store", signal: ctrl.signal });
+      let data = null;
+      try { data = await res.json(); } catch (e) {  }
+      if (!res.ok || !data || !data.ok) {
+        throw new Error((data && (data.message || data.error)) || ("HTTP " + res.status));
+      }
+      const raw = JSON.stringify(data.live || null) + "|" + (data.stale ? "1" : "0");
+      const changed = raw !== S.v1.lastRaw;
+      S.v1.data = data;
+      S.v1.at = Date.now();
+      S.v1.error = null;
+      if (changed) {
+        S.v1.lastRaw = raw;
+        v1Changed();
+      } else {
+        updateV1Panel();
+      }
+      delay = data.live && data.live.connected && !data.stale ? 650 : 1500;
+    } catch (e) {
+      S.v1.error = String((e && e.message) || e);
+      updateV1Panel();
+      delay = 2000;
+    } finally {
+      clearTimeout(timeout);
+      v1InFlight = false;
+      if (v1Timer !== null) { clearTimeout(v1Timer); v1Timer = null; }
+      v1Timer = setTimeout(v1Poll, delay);
+    }
+  }
+
+  function v1Poll() {
+    v1Timer = null;
+    if (document.hidden) {
+      v1Timer = setTimeout(v1Poll, 1500);
+      return;
+    }
+    loadV1();
+  }
+
+  function startV1Poll() {
+    if (!WORKER_URL) return;
+    loadV1();
   }
 
   // Alert pill band filter: X band is hidden completely; K band only shows
@@ -1172,6 +1443,7 @@
   }
 
   function itemSource(a) {
+    if (a.src === "v1g2") return "V1G2 live";
     if (a.src === "drivesmarter") {
       return a.database === "defender" ? "Defender Database" : "Drive Smarter community";
     }
@@ -1200,6 +1472,7 @@
     if (a.kind === "camera" && a.database === "defender") {
       cls += " def " + (a.pin === "red" ? "red" : a.pin === "air" ? "air" : a.pin === "hov" ? "hov" : "speed");
     }
+    if (a.src === "v1g2") cls += " v1g2 band-" + v1BandKey(a.band) + (a.prio ? " pulse" : "");
     return L.divIcon({
       className: "",
       html: '<div class="pin ' + cls + '">' + (PIN_SVG[a.kind] || PIN_SVG.camera) + "</div>",
@@ -1212,6 +1485,7 @@
   function alertItems() {
     const list = [];
     list.push(...flightItems());
+    if (S.layers.v1) list.push(...v1Items());
     if (S.layers.police) list.push(...policeItems());
     if (S.layers.ds) {
       list.push(...driveSmarterItems());
@@ -1223,6 +1497,7 @@
   }
 
   function kindRank(a) {
+    if (a.src === "v1g2") return 0.5;
     if (a.kind === "flight") return 0;
     if (a.kind === "police") return 1;
     if (a.kind === "radar" || a.kind === "laser") return 2;
@@ -1289,6 +1564,23 @@
   function showItem(a) {
     const dist = S.pos ? hav(S.pos.lat, S.pos.lon, a.lat, a.lon) : null;
     let html;
+    if (a.src === "v1g2") {
+      const laser = String(a.band || "").toLowerCase() === "laser";
+      const dir = v1DirText(a.dir) || "UNKNOWN";
+      const bar = (n) => Math.max(0, Math.min(8, Math.round(Number(n) || 0)));
+      html = '<div class="popup v1-popup"><b>V1G2 live — ' +
+        esc(v1BandShort(a.band)) + (laser ? "" : " " + esc(v1FreqGhz(a.freqMhz)) + " GHz") + "</b><br>" +
+        "Direction: " + dir + (a.prio ? " · PRIORITY" : "") +
+        "<br>Signal: front " + bar(a.fs) + "/8 · rear " + bar(a.rs) + "/8" +
+        "<br>Mode: " + esc(v1ModeText(a.v1mode)) + (a.v1muted ? " · MUTED" : "") +
+        (a.device ? "<br>Detector: " + esc(a.device) : "") +
+        "<br><small>Live from the Pi — " + ageText(a.t) + "</small></div>";
+      L.popup({ closeButton: true, autoPan: true })
+        .setLatLng([a.lat, a.lon])
+        .setContent(html)
+        .openOn(map);
+      return;
+    }
     if (a.kind === "flight") {
       const extra = [];
       if (a.operator) extra.push(esc(a.operator));
@@ -1436,7 +1728,8 @@
     const el = document.createElement("div");
     const kindClass = a.kind === "camera" ? "cam" : a.kind;
     el.className = "pill " + kindClass + " pill-new" +
-      (a.kind === "camera" && a.database === "defender" && a.pin === "red" ? " red" : "");
+      (a.kind === "camera" && a.database === "defender" && a.pin === "red" ? " red" : "") +
+      (a.src === "v1g2" ? " v1g2 band-" + v1BandKey(a.band) : "");
     setTimeout(() => el.classList.remove("pill-new"), 240);
     el.innerHTML =
       '<div class="pill-arrow"><svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -1460,6 +1753,7 @@
     const nowIn = new Set();
     const items = [];
     items.push(...flightItems());
+    if (S.layers.v1) items.push(...v1Items());
     if (S.layers.police) items.push(...policeItems());
     if (S.layers.ds) {
       items.push(...driveSmarterItems().filter(pillBandAllowed));
@@ -1494,8 +1788,10 @@
     let policeCount = 0;
     let trafficCount = 0;
     let cameraCount = 0;
+    let v1Count = 0;
     for (const a of nearby) {
-      if (a.kind === "flight" && flightCount < 4) { shown.push(a); flightCount++; }
+      if (a.src === "v1g2" && v1Count < 4) { shown.push(a); v1Count++; }
+      else if (a.kind === "flight" && flightCount < 4) { shown.push(a); flightCount++; }
       else if (a.kind === "police" && policeCount < 8) { shown.push(a); policeCount++; }
       else if ((a.kind === "traffic" || a.kind === "radar" || a.kind === "laser") && trafficCount < 5) { shown.push(a); trafficCount++; }
       else if (a.kind === "camera" && a.database === "defender" && cameraCount < 2) { shown.push(a); cameraCount++; }
@@ -1523,7 +1819,20 @@
       el.querySelector(".pill-arrow svg").style.transform = "rotate(" + Math.round(bearing) + "deg)";
       el.querySelector(".badge").textContent = itemSource(a);
       el.querySelector(".age").textContent = isFixedCam ? "fixed" : ageText(a.t);
-      if (a.kind === "flight") {
+      if (a.src === "v1g2") {
+        const laser = String(a.band || "").toLowerCase() === "laser";
+        const dir = v1DirKey(a.dir);
+        const rot = dir === "front" ? 0 : dir === "side" ? 90 : dir === "rear" ? 180 : 0;
+        el.querySelector(".pill-arrow svg").style.transform = "rotate(" + rot + "deg)";
+        el.querySelector(".badge").textContent = "V1G2 live";
+        el.querySelector(".age").textContent = a.prio ? "priority" : "live";
+        el.querySelector(".pill-title").textContent =
+          v1BandShort(a.band) + (laser ? "" : " " + v1FreqGhz(a.freqMhz) + " GHz");
+        el.querySelector(".thumbs").innerHTML =
+          "<strong>" + Math.max(Number(a.fs) || 0, Number(a.rs) || 0) + " bars</strong>";
+        const dirText = v1DirText(a.dir) || "unknown";
+        el.querySelector(".street").textContent = " · " + dirText + " · " + v1ModeText(a.v1mode);
+      } else if (a.kind === "flight") {
         const name = a.tail || a.callsign || (a.hex ? String(a.hex).toUpperCase() : "");
         el.querySelector(".pill-title").innerHTML = "Suspicious aircraft" +
           (name ? ' <span class="sub">' + esc(name) + "</span>" : "");
@@ -1567,8 +1876,13 @@
         const street = el.querySelector(".street");
         street.textContent = a.street ? "· " + a.street + (a.city ? ", " + a.city : "") : "";
       }
-      el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
-      el.classList.toggle("pill-stale", !isFixedCam && Date.now() - (a.fa || a.t) > 45 * 60000);
+      if (a.src === "v1g2") {
+        el.querySelector(".pill-dist").textContent = "at car";
+        el.classList.remove("pill-stale");
+      } else {
+        el.querySelector(".pill-dist").textContent = dist.toFixed(1) + " mi";
+        el.classList.toggle("pill-stale", !isFixedCam && Date.now() - (a.fa || a.t) > 45 * 60000);
+      }
     }
 
     // Keep DOM order matching nearest-first order, but only move nodes that
@@ -1710,6 +2024,7 @@
     if (!S.pos) return;
     const fresh = [];
     for (const a of shown) {
+      if (a.src === "v1g2") continue;
       if (a.kind !== "radar" && a.kind !== "laser") continue;
       const key = pillKey(a);
       if (alertedEnforcement.has(key)) continue;
@@ -1872,6 +2187,7 @@
     $("tgSpeed").checked = S.layers.speed;
     $("tgRed").checked = S.layers.red;
     $("tgDS").checked = S.layers.ds;
+    $("tgV1").checked = S.layers.v1;
     $("tgSound").checked = S.sound;
     $("tgVoice").checked = S.voice;
     document.querySelectorAll("#radiusSeg button").forEach((b) => {
@@ -1898,6 +2214,7 @@
     rebuildAlerts();
     updatePills(true);
     updateCounts();
+    updateV1Panel();
     updateSourceStatus();
   }
 
@@ -1956,6 +2273,7 @@
     $("tgSpeed").onchange = (e) => setLayer("speed", e.target.checked);
     $("tgRed").onchange = (e) => setLayer("red", e.target.checked);
     $("tgDS").onchange = (e) => setLayer("ds", e.target.checked);
+    $("tgV1").onchange = (e) => setLayer("v1", e.target.checked);
     $("tgSound").onchange = (e) => { S.sound = e.target.checked; store("sound", S.sound); if (S.sound) chime(); };
     $("tgVoice").onchange = (e) => { S.voice = e.target.checked; store("voice", S.voice); };
 
@@ -1991,6 +2309,7 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden || !S.pos) return;
       if (Date.now() - S.lastFetchStart >= REFRESH_MS - 1000) loadFeed();
+      if (WORKER_URL && !v1InFlight) loadV1();
     });
     window.addEventListener("online", () => {
       if (S.pos) loadFeed();
@@ -2019,6 +2338,7 @@
     updateSourceUI();
     updateLive();
     updateCoverageBanner();
+    startV1Poll();
 
     if (S.pos) loadFeed();
     startGPS(true);

@@ -1,3 +1,3 @@
 window.SENTINEL_CONFIG = {
-  workerUrl: "https://sentinel-map.motley-rocket.workers.dev",
+  workerUrl: "https://sentinel-map.ribbon-fish.workers.dev",
 };

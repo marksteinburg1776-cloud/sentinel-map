@@ -105,6 +105,125 @@ class QuotaExceeded extends WazeError {}
 class SessionExpired extends Error {}
 class AccountRejected extends Error {}
 
+// ------------------------------------------------------------ V1G2 live -----
+
+const V1_DIRS = new Set(["front", "side", "rear"]);
+
+function clampInt(value, lo, hi) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return lo;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function sanitizeV1State(body) {
+  if (!body || typeof body !== "object") return null;
+  const rawThreats = Array.isArray(body.threats) ? body.threats : [];
+  const threats = [];
+  for (const raw of rawThreats.slice(0, 15)) {
+    if (!raw || typeof raw !== "object") continue;
+    const bandRaw = String(raw.b != null ? raw.b : raw.band != null ? raw.band : "").trim().toUpperCase();
+    if (!V1_BANDS.has(bandRaw)) continue;
+    const band = bandRaw === "KA" ? "Ka" : bandRaw === "KU" ? "Ku" : bandRaw === "LASER" ? "Laser" : bandRaw;
+    const freq = Number(raw.f != null ? raw.f : raw.freq);
+    const dir = String(raw.d != null ? raw.d : raw.dir != null ? raw.dir : "").toLowerCase();
+    threats.push({
+      b: band,
+      f: Number.isFinite(freq) && freq >= 0 && freq <= 100000 ? Math.round(freq) : 0,
+      fs: clampInt(raw.fs, 0, 8),
+      rs: clampInt(raw.rs, 0, 8),
+      d: V1_DIRS.has(dir) ? dir : "",
+      p: !!(raw.p != null ? raw.p : raw.prio),
+    });
+  }
+  const dir = String(body.dir || "").toLowerCase();
+  const mode = clampInt(body.mode, 0, 3);
+  return {
+    connected: !!body.connected,
+    demo: !!body.demo,
+    muted: !!body.muted,
+    sys: body.sys == null ? true : !!body.sys,
+    mode: mode >= 1 ? mode : 1,
+    bars: clampInt(body.bars, 0, 8),
+    bogey: clampInt(body.bogey, 0, 15),
+    dir: V1_DIRS.has(dir) ? dir : "",
+    bands: String(body.bands || "").slice(0, 40),
+    v1: String(body.v1 || "").slice(0, 40),
+    fw: String(body.fw || "").slice(0, 40),
+    voltage: clampInt(body.voltage, 0, 1000),
+    ts: Number(body.ts) || 0,
+    threats,
+  };
+}
+
+async function v1Store(state) {
+  v1Memory = state;
+  try {
+    await caches.default.put(
+      new Request(V1_CACHE_KEY),
+      new Response(JSON.stringify(state), {
+        headers: { "content-type": "application/json", "cache-control": "max-age=86400" },
+      })
+    );
+  } catch (e) {
+    // Cache API is best-effort; memory still serves this isolate.
+  }
+}
+
+async function v1Load() {
+  try {
+    const hit = await caches.default.match(new Request(V1_CACHE_KEY));
+    if (hit) {
+      const data = await hit.json();
+      if (data && typeof data === "object") {
+        v1Memory = data;
+        return data;
+      }
+    }
+  } catch (e) {
+    // Fall back to isolate memory.
+  }
+  return v1Memory;
+}
+
+async function handleV1(request, env) {
+  const url = new URL(request.url);
+  if (url.pathname === "/v1/ingest") {
+    if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405);
+    let body;
+    try {
+      body = await request.json();
+    } catch (e) {
+      return json({ ok: false, error: "bad_json" }, 400);
+    }
+    const clean = sanitizeV1State(body);
+    if (!clean) return json({ ok: false, error: "bad_v1" }, 400);
+    const state = { ...clean, receivedAt: Date.now() };
+    await v1Store(state);
+    return json({ ok: true, receivedAt: state.receivedAt, threats: state.threats.length });
+  }
+  if (url.pathname === "/v1/live") {
+    if (request.method !== "GET") return json({ ok: false, error: "method_not_allowed" }, 405);
+    const now = Date.now();
+    const state = await v1Load();
+    const ageMs = state ? Math.max(0, now - (Number(state.receivedAt) || 0)) : null;
+    return json({
+      ok: true,
+      now,
+      stale: !state || ageMs > 8000,
+      ageMs,
+      live: state || null,
+    });
+  }
+  return json({ ok: false, error: "not_found" }, 404);
+}
+
+// Live V1G2 state pushed by the Orange Pi Android app. Ingest and live-read
+// are separate top-level requests, so each gets its own fresh subrequest
+// budget (the temporary account caps each invocation at 10).
+const V1_CACHE_KEY = "https://sentinel-map.internal/v1/live";
+const V1_BANDS = new Set(["X", "K", "KA", "KU", "LASER"]);
+let v1Memory = null;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function timeoutSignal(ms) {
@@ -2532,6 +2651,9 @@ export default {
     }
     if (url.pathname === "/health" && request.method === "GET") {
       return json({ ok: true, time: Date.now() });
+    }
+    if (url.pathname === "/v1/ingest" || url.pathname === "/v1/live") {
+      return handleV1(request, env);
     }
     if (request.method === "POST") return handleApi(request, env);
     if (request.method === "GET") {
