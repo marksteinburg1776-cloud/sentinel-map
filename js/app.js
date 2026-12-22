@@ -1278,10 +1278,14 @@
   let v1MqttRetryTimer = null;
   let v1MqttPingTimer = null;
   let v1MqttLastRx = 0;
+  let v1MqttLastData = 0;
   let v1MqttKill = null;
-  // Once a broker has accepted us, stay on it: the Pi publishes the V1 feed
-  // only to broker.emqx.io, so rotating to a fallback broker after a dropped
-  // socket would "reconnect" into an empty topic and freeze the HUD.
+  let v1MqttProbeTimer = null;
+  // Once the primary broker (or any broker that actually delivers V1 data)
+  // accepts us, stay on it: the Pi publishes the V1 feed only to
+  // broker.emqx.io, so rotating to a fallback broker after a dropped socket
+  // would "reconnect" into an empty topic and freeze the HUD. Fallbacks are
+  // probed briefly and then dropped if they stay silent.
   let v1MqttSticky = false;
 
   function v1MqttPacket(type, body) {
@@ -1563,6 +1567,7 @@
   function v1MqttConnect() {
     if (!V1_MQTT_TOPIC || !V1_MQTT_URLS.length || v1MqttWs) return;
     const url = V1_MQTT_URLS[v1MqttUrlIndex % V1_MQTT_URLS.length];
+    const primary = v1MqttUrlIndex % V1_MQTT_URLS.length === 0;
     let ws;
     try {
       ws = new WebSocket(url, "mqtt");
@@ -1578,15 +1583,15 @@
     let connectTimer = setTimeout(() => { if (v1MqttWs === ws) teardown(); }, 10000);
     let handshakeTimer = null;
     const teardown = () => {
+      if (v1MqttWs !== ws) return;
       if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
+      if (v1MqttProbeTimer) { clearTimeout(v1MqttProbeTimer); v1MqttProbeTimer = null; }
       if (v1MqttPingTimer) { clearInterval(v1MqttPingTimer); v1MqttPingTimer = null; }
       if (v1MqttKill === teardown) v1MqttKill = null;
-      if (v1MqttWs === ws) {
-        v1MqttWs = null;
-        try { ws.close(); } catch (e) {  }
-        scheduleV1MqttRetry();
-      }
+      v1MqttWs = null;
+      try { ws.close(); } catch (e) {  }
+      scheduleV1MqttRetry();
     };
     v1MqttKill = teardown;
     ws.onopen = () => {
@@ -1630,8 +1635,20 @@
         if (type === 0x20) {
           if (body.length < 2 || body[1] !== 0) { teardown(); return; }
           if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
-          v1MqttSticky = true;
+          v1MqttSticky = primary;
           v1MqttTries = 0;
+          if (!primary) {
+            // A fallback broker has no V1 feed unless the Pi bridges to it.
+            // Give it a short chance to deliver retained data, then move on
+            // so a transient primary outage cannot pin the HUD to an empty
+            // topic forever.
+            const probeStart = Date.now();
+            if (v1MqttProbeTimer) clearTimeout(v1MqttProbeTimer);
+            v1MqttProbeTimer = setTimeout(() => {
+              v1MqttProbeTimer = null;
+              if (v1MqttWs === ws && v1MqttLastData < probeStart) teardown();
+            }, 10000);
+          }
           const topic = v1MqttUtf8(V1_MQTT_TOPIC);
           const sb = new Uint8Array(2 + topic.length + 1);
           sb[0] = 0; sb[1] = 1;
@@ -1655,6 +1672,8 @@
           if (body.length < 2 + tl) continue;
           const topic = new TextDecoder().decode(body.subarray(2, 2 + tl));
           if (topic !== V1_MQTT_TOPIC) continue;
+          v1MqttLastData = Date.now();
+          v1MqttSticky = true;
           try {
             const st = JSON.parse(new TextDecoder().decode(body.subarray(2 + tl)));
             if (st && typeof st === "object") v1OnMqttState(st, !!(flags & 1));
