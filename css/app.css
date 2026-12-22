@@ -653,25 +653,46 @@ body.has-banner .source-status { bottom: 84px; }
 .v1-status.warn i { background: var(--traffic); }
 .v1-status.off { color: #fca5a5; border-color: rgba(240, 82, 82, 0.3); background: rgba(240, 82, 82, 0.07); }
 .v1-status.off i { background: var(--red); }
-.v1-mute-btn {
-  margin-left: auto;
+.v1-mute-big {
+  --v1: #7dd3fc;
+  --v1-rgb: 125, 211, 252;
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 900;
+  min-width: 260px;
+  height: 88px;
+  padding: 0 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   appearance: none;
-  border: 1px solid rgba(var(--v1-rgb), 0.55);
-  background: rgba(var(--v1-rgb), 0.16);
+  border: 2px solid rgba(var(--v1-rgb), 0.85);
+  border-radius: 24px;
+  background: rgba(10, 14, 20, 0.92);
   color: var(--v1);
-  border-radius: 999px;
-  padding: 5px 10px;
   font: inherit;
-  font-size: 10px;
+  font-size: 30px;
   font-weight: 800;
-  letter-spacing: 0.1em;
+  letter-spacing: 0.12em;
   line-height: 1;
   text-transform: uppercase;
+  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55), 0 0 0 4px rgba(var(--v1-rgb), 0.12);
+  backdrop-filter: blur(14px);
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
 }
-.v1-mute-btn:hover, .v1-mute-btn:active { background: rgba(var(--v1-rgb), 0.3); }
-.v1-mute-btn.on { background: var(--v1); border-color: var(--v1); color: #0a0c10; }
+.v1-mute-big[hidden] { display: none; }
+.v1-mute-big[data-band="ka"] { --v1: #ff453a; --v1-rgb: 255, 69, 58; }
+.v1-mute-big[data-band="k"] { --v1: #ffb020; --v1-rgb: 255, 176, 32; }
+.v1-mute-big[data-band="x"] { --v1: #3ddc84; --v1-rgb: 61, 220, 132; }
+.v1-mute-big[data-band="laser"] { --v1: #c084fc; --v1-rgb: 192, 132, 252; }
+.v1-mute-big[data-band="ku"] { --v1: #38bdf8; --v1-rgb: 56, 189, 248; }
+.v1-mute-big.on { background: var(--v1); border-color: var(--v1); color: #0a0c10; }
+.v1-mute-big:active { transform: translateX(-50%) scale(0.97); }
 .v1-main { display: flex; align-items: center; gap: 12px; min-height: 74px; }
 .v1-arrow {
   flex: 0 0 58px; width: 58px; height: 58px;
@@ -775,6 +796,7 @@ body.has-banner .source-status { bottom: 84px; }
     bottom: auto;
   }
   .v1-panel { top: calc(var(--topbar-h) + 132px); left: 10px; width: min(290px, calc(100vw - 80px)); }
+  .v1-mute-big { bottom: 132px; min-width: 220px; height: 76px; padding: 0 30px; font-size: 26px; }
   body.has-banner .source-status { bottom: auto; }
   .loc-card { left: 10px; right: 10px; width: auto; bottom: 10px; }
   .zoom-stack { top: auto; bottom: 230px; }

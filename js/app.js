@@ -1172,9 +1172,11 @@
     const st = cur && cur.st;
     const stale = !!(cur && cur.stale);
     const linkDown = stale && v1MqttLinkDead();
+    const muteBig = $("v1MuteBig");
     if (!S.layers.v1 || !st) {
       panel.hidden = true;
       panel.innerHTML = "";
+      if (muteBig) muteBig.hidden = true;
       return;
     }
     const fresh = !!cur.fresh;
@@ -1182,9 +1184,16 @@
     const top = threats[0] || null;
     const bandKey = top ? v1BandKey(top.b) : "none";
     const vol = Number(st.voltage) > 0 ? (Number(st.voltage) / 10).toFixed(1) + "V" : "";
-    const muteBtn = fresh && threats.length
-      ? '<button class="v1-mute-btn' + (st.muted ? " on" : "") + '" type="button" data-v1-act="mute" aria-pressed="' + (st.muted ? "true" : "false") + '">' + (st.muted ? "UNMUTE" : "MUTE") + "</button>"
-      : "";
+    if (muteBig) {
+      const showMute = fresh && threats.length > 0;
+      muteBig.hidden = !showMute;
+      if (showMute) {
+        muteBig.textContent = st.muted ? "UNMUTE" : "MUTE";
+        muteBig.classList.toggle("on", !!st.muted);
+        muteBig.dataset.band = bandKey;
+        muteBig.setAttribute("aria-pressed", st.muted ? "true" : "false");
+      }
+    }
     let status = "LIVE";
     let statusCls = "live";
     if (st.demo && st.connected) { status = "DEMO"; statusCls = "warn"; }
@@ -1248,7 +1257,7 @@
     panel.dataset.dir = top ? v1DirKey(top.d) : "none";
     panel.innerHTML =
       '<div class="v1-head"><span class="v1-brand">V1G2</span>' +
-      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span>" + muteBtn + "</div>" +
+      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span></div>" +
       body;
   }
 
@@ -2587,16 +2596,13 @@
     $("zoomIn").onclick = () => map.zoomIn(1);
     $("zoomOut").onclick = () => map.zoomOut(1);
 
-    const v1PanelEl = $("v1Panel");
-    if (v1PanelEl) {
-      v1PanelEl.addEventListener("click", (e) => {
-        const btn = e.target && e.target.closest ? e.target.closest("[data-v1-act='mute']") : null;
-        if (!btn) return;
-        e.preventDefault();
-        e.stopPropagation();
-        v1SendMute();
-      });
-    }
+    document.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("[data-v1-act='mute']") : null;
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      v1SendMute();
+    });
 
     document.querySelectorAll("#sourceSeg button").forEach((b) => {
       b.onclick = () => setSource(b.dataset.src);
