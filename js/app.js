@@ -1390,10 +1390,12 @@
     // a Pi whose clock drifted after a reboot still shows as online.
     if (retained) {
       const sent = Number(st.sentAt) || 0;
-      if (sent > 1700000000000) {
-        const age = now - sent;
-        if (age >= 0 && age < 60000) at = now - age;
-      }
+      // A plausible epoch is authoritative even when it is hours old. The
+      // broker keeps the last snapshot forever, so a Pi that dropped off the
+      // network would otherwise look like a live "waiting for V1G2" frame and
+      // the HUD could never say PI OFFLINE. Fall back to the grace window only
+      // when the clock was never set (a Pi without an RTC can report 2023).
+      if (sent > 1700000000000 && sent < now + 60000) at = Math.min(now, sent);
     }
     if (!S.v1.mqtt || JSON.stringify(S.v1.mqtt) !== JSON.stringify(st)) {
       S.v1.mqtt = st;
