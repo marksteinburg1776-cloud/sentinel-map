@@ -1171,6 +1171,7 @@
     const cur = S.layers.v1 ? v1Current() : null;
     const st = cur && cur.st;
     const stale = !!(cur && cur.stale);
+    const linkDown = stale && v1MqttLinkDead();
     if (!S.layers.v1 || !st) {
       panel.hidden = true;
       panel.innerHTML = "";
@@ -1188,12 +1189,15 @@
     let statusCls = "live";
     if (st.demo && st.connected) { status = "DEMO"; statusCls = "warn"; }
     if (!st.connected) { status = "SEARCHING"; statusCls = "warn"; }
-    if (stale) { status = "PI OFFLINE"; statusCls = "off"; }
+    if (stale) {
+      status = linkDown ? "RECONNECTING" : "PI OFFLINE";
+      statusCls = linkDown ? "warn" : "off";
+    }
 
     let body = "";
     if (!fresh || !top) {
       let line = "";
-      if (stale) line = "";
+      if (stale) line = linkDown ? "Reconnecting to live feed..." : "";
       else if (!st.connected) line = "Waiting for V1G2...";
       else if (st.demo) line = "Simulator is running on the Pi";
       else line = v1ModeText(st.mode) + (vol ? " - " + vol : "");
@@ -1201,7 +1205,7 @@
       body =
         '<div class="v1-main v1-standby">' +
         '<div class="v1-arrow" data-dir="none"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-width="1.5"/></svg></div>' +
-        '<div class="v1-readout"><div class="v1-standby-title">' + (stale ? "OFFLINE" : st.connected ? "STANDBY" : "SEARCHING") + "</div>" +
+        '<div class="v1-readout"><div class="v1-standby-title">' + (stale ? (linkDown ? "RECONNECTING" : "OFFLINE") : st.connected ? "STANDBY" : "SEARCHING") + "</div>" +
         subLine + "</div></div>";
     } else {
       const isLaser = String(top.b || "").toLowerCase() === "laser";
@@ -1254,8 +1258,9 @@
 
   function v1Refresh() {
     const cur = S.layers.v1 ? v1Current() : null;
+    const linkDown = !!cur && cur.stale && v1MqttLinkDead();
     const key = cur
-      ? [cur.source, cur.stale ? "1" : "0", cur.fresh ? "1" : "0", JSON.stringify(cur.st)].join("|")
+      ? [cur.source, cur.stale ? "1" : "0", cur.fresh ? "1" : "0", linkDown ? "1" : "0", JSON.stringify(cur.st)].join("|")
       : "";
     if (key === S.v1.lastView) return;
     S.v1.lastView = key;
@@ -1272,6 +1277,12 @@
   let v1MqttTries = 0;
   let v1MqttRetryTimer = null;
   let v1MqttPingTimer = null;
+  let v1MqttLastRx = 0;
+  let v1MqttKill = null;
+  // Once a broker has accepted us, stay on it: the Pi publishes the V1 feed
+  // only to broker.emqx.io, so rotating to a fallback broker after a dropped
+  // socket would "reconnect" into an empty topic and freeze the HUD.
+  let v1MqttSticky = false;
 
   function v1MqttPacket(type, body) {
     const rl = [];
@@ -1327,12 +1338,43 @@
   function scheduleV1MqttRetry() {
     if (v1MqttRetryTimer) return;
     v1MqttTries++;
-    v1MqttUrlIndex = (v1MqttUrlIndex + 1) % Math.max(1, V1_MQTT_URLS.length);
-    const delay = Math.min(15000, 1200 * v1MqttTries);
+    if (!v1MqttSticky) {
+      v1MqttUrlIndex = (v1MqttUrlIndex + 1) % Math.max(1, V1_MQTT_URLS.length);
+    }
+    const delay = v1MqttSticky
+      ? Math.min(5000, 400 * v1MqttTries)
+      : Math.min(15000, 1200 * v1MqttTries);
     v1MqttRetryTimer = setTimeout(() => {
       v1MqttRetryTimer = null;
       v1MqttConnect();
     }, delay);
+  }
+
+  // A WebSocket can stay "open" while the car browser sleeps or Wi-Fi roams,
+  // so no error or close event ever fires. The Pi publishes at least every
+  // couple of seconds and answers PINGREQ, so if nothing has arrived for a
+  // while the link is dead even though readyState still says OPEN. Treat that
+  // as a broken link so the HUD says RECONNECTING instead of PI OFFLINE.
+  function v1MqttLinkDead() {
+    const ws = v1MqttWs;
+    if (!ws || ws.readyState !== 1) return true;
+    return v1MqttLastRx > 0 && Date.now() - v1MqttLastRx > 8000;
+  }
+
+  // Called when the page wakes up or regains focus: if the WebSocket died
+  // silently (common in car browsers after sleep or a network change) tear it
+  // down and reconnect immediately instead of waiting for the next retry.
+  function v1MqttKick() {
+    if (!V1_MQTT_TOPIC || !V1_MQTT_URLS.length) return;
+    const ws = v1MqttWs;
+    const now = Date.now();
+    const dead = !ws || ws.readyState > 1 ||
+      (ws.readyState === 1 && v1MqttLastRx > 0 && now - v1MqttLastRx > 8000);
+    if (!dead) return;
+    if (v1MqttKill) { try { v1MqttKill(); } catch (e) {  } }
+    if (v1MqttRetryTimer) { clearTimeout(v1MqttRetryTimer); v1MqttRetryTimer = null; }
+    v1MqttTries = 0;
+    v1MqttConnect();
   }
 
   function v1OnMqttState(st, retained) {
@@ -1530,17 +1572,25 @@
     }
     ws.binaryType = "arraybuffer";
     v1MqttWs = ws;
+    v1MqttLastRx = 0;
     let buf = new Uint8Array(0);
     const clientId = "sentinelmap-" + Math.random().toString(36).slice(2, 10);
+    let connectTimer = setTimeout(() => { if (v1MqttWs === ws) teardown(); }, 10000);
+    let handshakeTimer = null;
     const teardown = () => {
+      if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
       if (v1MqttPingTimer) { clearInterval(v1MqttPingTimer); v1MqttPingTimer = null; }
+      if (v1MqttKill === teardown) v1MqttKill = null;
       if (v1MqttWs === ws) {
         v1MqttWs = null;
         try { ws.close(); } catch (e) {  }
         scheduleV1MqttRetry();
       }
     };
+    v1MqttKill = teardown;
     ws.onopen = () => {
+      if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       v1MqttTries = 0;
       const cid = new TextEncoder().encode(clientId);
       const body = new Uint8Array(10 + 2 + cid.length);
@@ -1548,10 +1598,15 @@
       body[10] = cid.length >> 8;
       body[11] = cid.length & 255;
       body.set(cid, 12);
-      try { ws.send(v1MqttPacket(0x10, body)); } catch (e) { teardown(); }
+      try { ws.send(v1MqttPacket(0x10, body)); } catch (e) { teardown(); return; }
+      handshakeTimer = setTimeout(() => {
+        if (v1MqttWs === ws && !v1MqttLastRx) teardown();
+      }, 8000);
     };
     ws.onmessage = (ev) => {
+      if (v1MqttWs !== ws) return;
       if (!(ev.data instanceof ArrayBuffer)) return;
+      v1MqttLastRx = Date.now();
       const chunk = new Uint8Array(ev.data);
       const merged = new Uint8Array(buf.length + chunk.length);
       merged.set(buf);
@@ -1574,6 +1629,9 @@
         buf = buf.slice(p + len);
         if (type === 0x20) {
           if (body.length < 2 || body[1] !== 0) { teardown(); return; }
+          if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
+          v1MqttSticky = true;
+          v1MqttTries = 0;
           const topic = v1MqttUtf8(V1_MQTT_TOPIC);
           const sb = new Uint8Array(2 + topic.length + 1);
           sb[0] = 0; sb[1] = 1;
@@ -1585,10 +1643,12 @@
           lockoutPublishPosition(true);
           if (v1MqttPingTimer) clearInterval(v1MqttPingTimer);
           v1MqttPingTimer = setInterval(() => {
-            if (ws.readyState === 1) {
-              try { ws.send(new Uint8Array([0xc0, 0x00])); } catch (e) {  }
-            }
-          }, 20000);
+            if (v1MqttWs !== ws || ws.readyState !== 1) { teardown(); return; }
+            // A dead half-open socket never delivers PINGRESP; if nothing has
+            // arrived for a while, drop it and reconnect.
+            if (Date.now() - v1MqttLastRx > 12000) { teardown(); return; }
+            try { ws.send(new Uint8Array([0xc0, 0x00])); } catch (e) { teardown(); }
+          }, 5000);
         } else if (type === 0x30) {
           if (body.length < 2) continue;
           const tl = (body[0] << 8) | body[1];
@@ -2563,12 +2623,23 @@
     }, { once: true });
 
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden || !S.pos) return;
+      if (document.hidden) return;
+      v1MqttKick();
+      v1Refresh();
+      if (!S.pos) return;
       if (Date.now() - S.lastFetchStart >= REFRESH_MS - 1000) loadFeed();
       if (WORKER_URL && !v1InFlight) loadV1();
     });
     window.addEventListener("online", () => {
+      v1MqttKick();
       if (S.pos) loadFeed();
+    });
+    window.addEventListener("pageshow", () => {
+      v1MqttKick();
+      v1Refresh();
+    });
+    window.addEventListener("focus", () => {
+      v1MqttKick();
     });
 
     if (URL_PARAMS.get("demo") === "1") setTimeout(toggleDemo, 800);
