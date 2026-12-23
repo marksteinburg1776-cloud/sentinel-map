@@ -255,7 +255,7 @@ button { font-family: inherit; }
   left: 16px;
   bottom: 16px;
   z-index: 850;
-  width: min(430px, calc(100vw - 32px));
+  width: min(430px, calc(50vw - 160px), calc(100vw - 32px));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -808,5 +808,5 @@ body.has-banner .source-status { bottom: 84px; }
   .brand-name { font-size: 22px; }
   .pill-tray { width: 420px; right: 84px; }
   .pill-title { font-size: 17px; }
-  .loc-card { width: 460px; }
+  .loc-card { width: min(460px, calc(50vw - 160px)); }
 }
