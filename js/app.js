@@ -33,6 +33,7 @@
   const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
   const SOURCES = ["trafficjson", "wzsabre"];
+  const SOURCE_DEFAULT = "wzsabre";
   const GATE_CODE = "5530";
 
   const TYPE_LABEL = {
@@ -119,7 +120,20 @@
 
   const $ = (id) => document.getElementById(id);
 
-  const savedSrc = localStorage.getItem(STORE + "src");
+  let savedSrc = null;
+  try { savedSrc = localStorage.getItem(STORE + "src"); } catch (e) {  }
+  // One-time migration: wzSabre is now the standard source, even for
+  // browsers that previously stored the old wzTesla default. A later manual
+  // choice in Settings still sticks because the marker is only written once.
+  let srcDefaultMark = "";
+  try { srcDefaultMark = localStorage.getItem(STORE + "src.default") || ""; } catch (e) {  }
+  if (srcDefaultMark !== SOURCE_DEFAULT) {
+    savedSrc = SOURCE_DEFAULT;
+    try {
+      localStorage.setItem(STORE + "src", SOURCE_DEFAULT);
+      localStorage.setItem(STORE + "src.default", SOURCE_DEFAULT);
+    } catch (e) {  }
+  }
   const savedRadius = Number(localStorage.getItem(STORE + "radius") || FETCH_RADIUS_MI);
   const S = {
     feed: null,
@@ -141,7 +155,7 @@
     camsError: false,
     pos: null,
     follow: true,
-    source: SOURCES.includes(savedSrc) ? savedSrc : "trafficjson",
+    source: SOURCES.includes(savedSrc) ? savedSrc : SOURCE_DEFAULT,
     radiusMi: savedRadius === 3 ? 3 : FETCH_RADIUS_MI,
     night: localStorage.getItem(STORE + "night") !== "day",
     layers: {
@@ -152,8 +166,8 @@
       ds: localStorage.getItem(STORE + "l.ds") !== "0",
       v1: localStorage.getItem(STORE + "l.v1") !== "0",
     },
-    sound: localStorage.getItem(STORE + "sound") !== "0",
-    voice: localStorage.getItem(STORE + "voice") !== "0",
+    sound: localStorage.getItem(STORE + "sound") !== "0" && localStorage.getItem(STORE + "sound") !== "false",
+    voice: localStorage.getItem(STORE + "voice") !== "0" && localStorage.getItem(STORE + "voice") !== "false",
     demo: null,
     demoAngle: 0,
   };
@@ -176,6 +190,8 @@
   let alertedFlights = new Set();
   let alertedTraffic = new Set();
   let alertedEnforcement = new Set();
+  let v1KaActive = new Set();
+  const v1KaSpokenAt = new Map();
   let audioCtx = null;
   let activeController = null;
   let activeRequest = 0;
@@ -1158,6 +1174,61 @@
     return s === "ka" ? "ka" : s === "k" ? "k" : s === "x" ? "x" : s === "laser" ? "laser" : "ku";
   }
 
+  // V1G2 voice: Ka band only, never K band. Format:
+  //   "Ka band 34.712, ahead[, 2 bogeys]."
+  // The bogey count is omitted when there is only one bogey. A key is kept
+  // active while the threat is present so streaming MQTT frames do not repeat
+  // the announcement; the short spoken cooldown also guards against a single
+  // dropped frame re-triggering the same signal.
+  const V1_KA_VOICE_DIR = { front: "ahead", rear: "behind", side: "to side" };
+  const V1_KA_VOICE_REPEAT_MS = 15000;
+
+  function v1KaThreatKey(t) {
+    return Math.round(Number(t.f)) + ":" + (String(t.d || "").toLowerCase() || "none");
+  }
+
+  function v1KaSpeech(t, bogey) {
+    const dir = V1_KA_VOICE_DIR[String(t.d || "").toLowerCase()] || "ahead";
+    const n = Math.max(0, Math.round(Number(bogey) || 0));
+    return "Ka band " + v1FreqGhz(t.f) + ", " + dir +
+      (n > 1 ? ", " + n + " bogeys" : "") + ".";
+  }
+
+  function announceV1Ka(st, retained) {
+    if (!st || typeof st !== "object") return;
+    const threats = Array.isArray(st.threats) ? st.threats.filter(Boolean) : [];
+    const ka = threats.filter((t) => String(t.b || "").toLowerCase() === "ka" && Number(t.f) > 0);
+    const keys = new Set(ka.map(v1KaThreatKey));
+    if (!st.connected || st.demo || retained) {
+      // Never speak a retained snapshot delivered on subscribe/reconnect;
+      // remember its Ka signals so the next live frame does not suddenly
+      // announce an old alert, while a genuinely new Ka signal still will.
+      v1KaActive = keys;
+      return;
+    }
+    for (const k of Array.from(v1KaActive)) {
+      if (!keys.has(k)) v1KaActive.delete(k);
+    }
+    if (!ka.length || !S.voice) return;
+    const now = Date.now();
+    const fresh = [];
+    for (const t of ka) {
+      const key = v1KaThreatKey(t);
+      if (v1KaActive.has(key)) continue;
+      v1KaActive.add(key);
+      const last = v1KaSpokenAt.get(key) || 0;
+      if (now - last < V1_KA_VOICE_REPEAT_MS) continue;
+      v1KaSpokenAt.set(key, now);
+      fresh.push(t);
+    }
+    if (!fresh.length) return;
+    for (const [k, at] of v1KaSpokenAt) {
+      if (now - at > 120000) v1KaSpokenAt.delete(k);
+    }
+    const count = Math.max(1, Math.round(Number(st.bogey) || 0), threats.length, ka.length);
+    speakText(fresh.map((t) => v1KaSpeech(t, count)).join(" "));
+  }
+
   function v1BarsHtml(value) {
     const n = Math.max(0, Math.min(8, Math.round(Number(value) || 0)));
     let html = '<span class="v1-bars">';
@@ -1415,6 +1486,7 @@
       S.v1.mqttLiveAt = now;
       lockoutObserve(st);
     }
+    announceV1Ka(st, retained);
     v1Refresh();
   }
 
@@ -2091,7 +2163,8 @@
   function makePill(a) {
     const el = document.createElement("div");
     const kindClass = a.kind === "camera" ? "cam" : a.kind;
-    el.className = "pill " + kindClass + " pill-new" +
+    const dsCommunity = a.src === "drivesmarter" && a.database !== "defender";
+    el.className = "pill " + kindClass + (dsCommunity ? " ds" : "") + " pill-new" +
       (a.kind === "camera" && a.database === "defender" && a.pin === "red" ? " red" : "");
     setTimeout(() => el.classList.remove("pill-new"), 240);
     el.innerHTML =
@@ -2283,14 +2356,7 @@
     if (!fresh.length) return;
     fresh.sort((x, y) => x.dist - y.dist);
     if (S.sound) chime();
-    if (S.voice && "speechSynthesis" in window) {
-      try {
-        const text = fresh.map((f) => policeSpeech(f.a, f.dist)).join(" ");
-        const u = new SpeechSynthesisUtterance(text);
-        u.rate = 1.02;
-        speechSynthesis.speak(u);
-      } catch (e) {  }
-    }
+    if (S.voice) speakText(fresh.map((f) => policeSpeech(f.a, f.dist)).join(" "));
   }
 
   function trafficSpeech(a, distMi) {
@@ -2313,14 +2379,7 @@
     if (!fresh.length) return;
     fresh.sort((x, y) => x.dist - y.dist);
     if (S.sound) chime();
-    if (S.voice && "speechSynthesis" in window) {
-      try {
-        const text = fresh.map((f) => trafficSpeech(f.a, f.dist)).join(" ");
-        const u = new SpeechSynthesisUtterance(text);
-        u.rate = 1.02;
-        speechSynthesis.speak(u);
-      } catch (e) {  }
-    }
+    if (S.voice) speakText(fresh.map((f) => trafficSpeech(f.a, f.dist)).join(" "));
   }
 
   function flightSpeech(a, distMi) {
@@ -2343,14 +2402,7 @@
     if (!fresh.length) return;
     fresh.sort((x, y) => x.dist - y.dist);
     if (S.sound) chime();
-    if (S.voice && "speechSynthesis" in window) {
-      try {
-        const text = fresh.map((f) => flightSpeech(f.a, f.dist)).join(" ");
-        const u = new SpeechSynthesisUtterance(text);
-        u.rate = 1.02;
-        speechSynthesis.speak(u);
-      } catch (e) {  }
-    }
+    if (S.voice) speakText(fresh.map((f) => flightSpeech(f.a, f.dist)).join(" "));
   }
 
   function driveSmarterSpeech(a, distMi) {
@@ -2377,14 +2429,193 @@
     if (!fresh.length) return;
     fresh.sort((x, y) => x.dist - y.dist);
     if (S.sound) chime();
-    if (S.voice && "speechSynthesis" in window) {
-      try {
-        const text = fresh.map((f) => driveSmarterSpeech(f.a, f.dist)).join(" ");
-        const u = new SpeechSynthesisUtterance(text);
-        u.rate = 1.02;
-        speechSynthesis.speak(u);
-      } catch (e) {  }
+    if (S.voice) speakText(fresh.map((f) => driveSmarterSpeech(f.a, f.dist)).join(" "));
+  }
+
+  // Voice output. Tesla's Chromium exposes speechSynthesis but commonly has
+  // no installed TTS voices, so speak() silently does nothing. Play the
+  // announcement as an MP3 from Google Translate TTS through an
+  // HTMLAudioElement (unlocked by the access-code gesture), then fall back
+  // to speechSynthesis when audio playback or the network is unavailable.
+  const TTS_HOSTS = [
+    "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=",
+    "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=en&q=",
+  ];
+  const TTS_SILENT_WAV = "data:audio/wav;base64,UklGRiUAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQEAAACA";
+  const TTS_QUEUE_MAX = 8;
+  let ttsQueue = [];
+  let ttsBusy = false;
+  let ttsAudio = null;
+  let ttsUtterance = null;
+  let ttsPrimed = false;
+  let ttsPriming = false;
+  let ttsGen = 0;
+  let ttsCancelCurrent = null;
+
+  function ttsEnsureAudio() {
+    if (!ttsAudio) {
+      ttsAudio = new Audio();
+      ttsAudio.preload = "auto";
+      ttsAudio.setAttribute("playsinline", "");
     }
+    return ttsAudio;
+  }
+
+  function ttsChunks(text) {
+    const s = String(text || "").replace(/\s+/g, " ").trim();
+    if (!s) return [];
+    const out = [];
+    let rest = s;
+    while (rest.length > 180) {
+      let cut = rest.lastIndexOf(" ", 180);
+      if (cut < 60) cut = 180;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
+    return out;
+  }
+
+  function ttsNativeSpeak(text) {
+    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return;
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1.02;
+      u.lang = "en-US";
+      const voices = typeof speechSynthesis.getVoices === "function" ? speechSynthesis.getVoices() : [];
+      const voice = voices.find((v) => /^en[-_]/i.test(String(v.lang || ""))) ||
+        voices.find((v) => /english/i.test(String(v.name || "")));
+      if (voice) u.voice = voice;
+      ttsUtterance = u;
+      speechSynthesis.speak(u);
+    } catch (e) {  }
+  }
+
+  function ttsPlayText(text) {
+    return new Promise((resolve) => {
+      let hostIdx = 0;
+      const audio = ttsEnsureAudio();
+      const attempt = () => {
+        let done = false;
+        let startTimer = null;
+        let endTimer = null;
+        let cancel = null;
+        const finish = (ok, cancelled) => {
+          if (done) return;
+          done = true;
+          if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+          if (endTimer) { clearTimeout(endTimer); endTimer = null; }
+          audio.onplaying = null;
+          audio.onended = null;
+          audio.onerror = null;
+          if (ttsCancelCurrent === cancel) ttsCancelCurrent = null;
+          if (cancelled) { resolve(false); return; }
+          if (ok) { resolve(true); return; }
+          if (hostIdx + 1 < TTS_HOSTS.length) {
+            hostIdx++;
+            attempt();
+            return;
+          }
+          resolve(false);
+        };
+        cancel = () => {
+          try { audio.pause(); } catch (e) {  }
+          finish(false, true);
+        };
+        ttsCancelCurrent = cancel;
+        try {
+          audio.onplaying = () => {
+            if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+          };
+          audio.onended = () => finish(true);
+          audio.onerror = () => finish(false);
+          audio.muted = false;
+          audio.src = TTS_HOSTS[hostIdx] + encodeURIComponent(text);
+          const p = audio.play();
+          if (p && typeof p.then === "function") p.catch(() => finish(false));
+          startTimer = setTimeout(() => {
+            try { audio.pause(); } catch (e) {  }
+            finish(false);
+          }, 7000);
+          endTimer = setTimeout(() => {
+            try { audio.pause(); } catch (e) {  }
+            finish(false);
+          }, 30000);
+        } catch (e) {
+          finish(false);
+        }
+      };
+      attempt();
+    });
+  }
+
+  async function ttsPlayNext() {
+    if (ttsBusy) return;
+    const text = ttsQueue.shift();
+    if (!text) return;
+    const gen = ttsGen;
+    ttsBusy = true;
+    const ok = await ttsPlayText(text);
+    if (gen !== ttsGen) return;
+    ttsBusy = false;
+    if (!ok) ttsNativeSpeak(text);
+    if (ttsQueue.length) setTimeout(ttsPlayNext, ok ? 35 : 0);
+  }
+
+  function speakText(text) {
+    if (!S.voice) return;
+    for (const chunk of ttsChunks(text)) ttsQueue.push(chunk);
+    while (ttsQueue.length > TTS_QUEUE_MAX) ttsQueue.shift();
+    ttsPlayNext();
+  }
+
+  function ttsStop() {
+    ttsGen++;
+    ttsQueue = [];
+    if (ttsCancelCurrent) {
+      const cancel = ttsCancelCurrent;
+      ttsCancelCurrent = null;
+      try { cancel(); } catch (e) {  }
+    }
+    if (ttsAudio) {
+      try { ttsAudio.pause(); } catch (e) {  }
+    }
+    ttsBusy = false;
+    try { if ("speechSynthesis" in window) speechSynthesis.cancel(); } catch (e) {  }
+  }
+
+  // Called from the first user gesture (code entry / touch) so the car
+  // browser allows audio playback for later alert announcements.
+  function primeVoice() {
+    if (ttsPrimed || ttsPriming) return;
+    ttsPriming = true;
+    try {
+      // Unlock the same <audio> element that ttsPlayText will later reuse;
+      // some car browsers only permit playback on an element that has
+      // already been started inside a user gesture.
+      const a = ttsEnsureAudio();
+      a.muted = true;
+      const ok = () => {
+        ttsPriming = false;
+        ttsPrimed = true;
+        if (a.src === TTS_SILENT_WAV) {
+          try { a.pause(); } catch (e) {  }
+        }
+        a.muted = false;
+      };
+      const fail = () => { ttsPriming = false; a.muted = false; };
+      a.src = TTS_SILENT_WAV;
+      const p = a.play();
+      if (p && typeof p.then === "function") p.then(ok).catch(fail);
+      else ok();
+    } catch (e) {
+      ttsPriming = false;
+    }
+    try {
+      if ("speechSynthesis" in window && typeof speechSynthesis.getVoices === "function") {
+        speechSynthesis.getVoices();
+      }
+    } catch (e) {  }
   }
 
   function chime() {
@@ -2617,8 +2848,12 @@
     $("tgRed").onchange = (e) => setLayer("red", e.target.checked);
     $("tgDS").onchange = (e) => setLayer("ds", e.target.checked);
     $("tgV1").onchange = (e) => setLayer("v1", e.target.checked);
-    $("tgSound").onchange = (e) => { S.sound = e.target.checked; store("sound", S.sound); if (S.sound) chime(); };
-    $("tgVoice").onchange = (e) => { S.voice = e.target.checked; store("voice", S.voice); };
+    $("tgSound").onchange = (e) => { S.sound = e.target.checked; store("sound", S.sound ? "1" : "0"); if (S.sound) chime(); };
+    $("tgVoice").onchange = (e) => {
+      S.voice = e.target.checked;
+      store("voice", S.voice ? "1" : "0");
+      if (!S.voice) ttsStop();
+    };
 
     document.querySelectorAll("[data-jump]").forEach((b) => {
       b.onclick = () => {
@@ -2646,8 +2881,10 @@
     });
 
     document.addEventListener("pointerdown", () => {
+      primeVoice();
       if (!audioCtx) chime();
-    }, { once: true });
+    }, { once: true, capture: true });
+    document.addEventListener("keydown", primeVoice, { once: true, capture: true });
 
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) return;
@@ -2724,6 +2961,7 @@
       if (String(input.value || "").trim() === GATE_CODE) {
         err.textContent = "";
         gate.hidden = true;
+        primeVoice();
         start();
         return;
       }

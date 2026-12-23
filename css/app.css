@@ -7,8 +7,8 @@
   --muted: #8ea4bd;
   --police: #38bdf8;
   --police-deep: #0a6ea8;
-  --traffic: #f59e0b;
-  --traffic-deep: #9a5b00;
+  --traffic: #f97316;
+  --traffic-deep: #9a3412;
   --speed: #fbbf24;
   --red: #f05252;
   --ok: #34d399;
@@ -189,12 +189,15 @@ button { font-family: inherit; }
   width: 4px;
   background: var(--police);
 }
+.pill.traffic { border-color: rgba(249, 115, 22, 0.34); }
+.pill.ds { border-color: rgba(168, 85, 247, 0.34); }
 .pill.traffic::before { background: var(--traffic); }
 .pill.cam::before { background: var(--speed); }
 .pill.police::before { background: var(--police); }
 .pill.flight::before { background: #a855f7; }
 .pill.radar::before { background: #0e7490; }
 .pill.laser::before { background: #be123c; }
+.pill.ds::before { background: #a855f7; }
 .pill.cam.red::before { background: #dc2626; }
 .pill.out { animation: pill-out 0.18s ease-in forwards; }
 @keyframes pill-in { from { opacity: 0; transform: translateX(16px) scale(0.98); } }
@@ -209,10 +212,11 @@ button { font-family: inherit; }
   color: var(--police);
   margin-top: 1px;
 }
-.pill.traffic .pill-arrow { background: rgba(245, 158, 11, 0.12); color: var(--traffic); }
+.pill.traffic .pill-arrow { background: rgba(249, 115, 22, 0.16); color: #fb923c; }
 .pill.flight .pill-arrow { background: rgba(168, 85, 247, 0.14); color: #c084fc; }
 .pill.radar .pill-arrow { background: rgba(14, 116, 144, 0.22); color: #22d3ee; }
 .pill.laser .pill-arrow { background: rgba(190, 18, 60, 0.2); color: #fb7185; }
+.pill.ds .pill-arrow { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
 .pill-arrow svg { width: 20px; height: 20px; transition: transform 0.25s ease; }
 
 .pill-body { min-width: 0; flex: 1; }
@@ -228,11 +232,12 @@ button { font-family: inherit; }
   color: #7dd3fc;
   border: 1px solid rgba(56, 189, 248, 0.25);
 }
-.pill.traffic .badge { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245, 158, 11, 0.28); }
+.pill.traffic .badge { background: rgba(249, 115, 22, 0.17); color: #fdba74; border-color: rgba(249, 115, 22, 0.34); }
 .pill.cam .badge { background: rgba(251, 191, 36, 0.14); color: #fde68a; border-color: rgba(251, 191, 36, 0.28); }
 .pill.flight .badge { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.3); }
 .pill.radar .badge { background: rgba(14, 116, 144, 0.24); color: #67e8f9; border-color: rgba(34, 211, 238, 0.3); }
 .pill.laser .badge { background: rgba(190, 18, 60, 0.22); color: #fda4af; border-color: rgba(251, 113, 133, 0.3); }
+.pill.ds .badge { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.38); }
 .age { font-size: 12px; color: var(--muted); }
 .agency { font-size: 12px; color: var(--muted); }
 
@@ -347,7 +352,7 @@ body.has-banner .source-status { bottom: 84px; }
   flex: 0 0 auto;
 }
 .src-chip.ok i { background: var(--ok); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.14); }
-.src-chip.warn i { background: var(--traffic); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.14); }
+.src-chip.warn i { background: var(--traffic); box-shadow: 0 0 0 4px rgba(249, 115, 22, 0.14); }
 .src-chip.off i { background: var(--red); box-shadow: 0 0 0 4px rgba(240, 82, 82, 0.14); }
 .src-chip b { color: var(--text); font-weight: 700; font-size: 11.5px; }
 
@@ -522,7 +527,7 @@ body.has-banner .source-status { bottom: 84px; }
 .dot.cover { background: rgba(148, 180, 214, 0.5); }
 .dot.sound { background: var(--ok); }
 .dot.voice { background: #a78bfa; }
-.dot.ds { background: #22d3ee; }
+.dot.ds { background: #a855f7; }
 
 .sources { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
 .sources li { position: relative; padding-right: 78px; }
