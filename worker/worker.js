@@ -47,6 +47,23 @@ const DEVICES = [
   ["Nothing", "A065", "15-SDK35", 1080, 2412],
 ];
 
+// Traffic2.json wzTesla identity: Apple iPhone devices, iOS versions and screens.
+const TESLA_DEVICES = [
+  ["Apple", "iPhone15,2", "18.6.2", 1179, 2556],
+  ["Apple", "iPhone15,3", "18.6.2", 1290, 2796],
+  ["Apple", "iPhone16,1", "18.7", 1179, 2556],
+  ["Apple", "iPhone16,2", "26.0.1", 1290, 2796],
+  ["Apple", "iPhone17,1", "26.0.1", 1206, 2622],
+  ["Apple", "iPhone17,2", "26.1", 1320, 2868],
+  ["Apple", "iPhone17,3", "18.7", 1179, 2556],
+];
+
+function wazeHostFor(lat, lon) {
+  if (lon >= 34.1 && lon <= 36.0 && lat >= 29.4 && lat <= 33.5) return "rt-xlb-il.waze.com";
+  if (lon < -30.0) return "rt-xlb-am.waze.com";
+  return "rt-xlb-row.waze.com";
+}
+
 const ALERT_TYPES = {
   0: "UNKNOWN_TYPE", 1: "CHIT_CHAT", 2: "POLICE", 3: "ACCIDENT", 4: "JAM",
   5: "TRAFFIC_INFO", 6: "HAZARD", 7: "MISC", 8: "CONSTRUCTION", 9: "PARKING",
@@ -578,14 +595,39 @@ function firstError(batch) {
   return null;
 }
 
+function removeAlertUuid(el) {
+  const known = new Set([1, 2001, 2003, 2108, 2184, 2219, 2220, 2224, 2225, 2708, 2744, 2745]);
+  for (const [field, arr] of el) {
+    if (known.has(field)) continue;
+    for (const [wire, val] of arr) {
+      if (wire !== 2 || !val || !val.length) continue;
+      try {
+        const inner = parseMessage(val);
+        const uuid = pStr(inner, 1);
+        if (uuid && uuid.length >= 8) return uuid;
+      } catch (e) {  }
+    }
+  }
+  return "";
+}
+
 function parseAlerts(batch) {
   const alerts = [];
   const removed = [];
+  const events = [];
   const now = Date.now();
   for (const el of msgValues(batch, 1001)) {
-    const old = pStr(el, 2001);
-    if (old.startsWith("RmAlert,")) {
-      removed.push(old.slice(8).trim());
+    const old = pStr(el, 2001).trim();
+    if (old.indexOf("RmAlert,") === 0) {
+      const id = old.substring(8).trim();
+      removed.push(id);
+      events.push({ removed: true, id });
+      continue;
+    }
+    const removeUuid = removeAlertUuid(el);
+    if (removeUuid) {
+      removed.push(removeUuid);
+      events.push({ removed: true, id: removeUuid });
       continue;
     }
     const action = msgValue(el, 2708);
@@ -601,14 +643,18 @@ function parseAlerts(batch) {
     if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180)) continue;
     if (Math.abs(lat) < 0.001 && Math.abs(lon) < 0.001) continue;
     const typeCode = pInt(info, 1);
-    const atype = ALERT_TYPES[typeCode] || "UNKNOWN_" + typeCode;
-    const subtype = ALERT_SUBTYPES[pInt(info, 2)] || "";
+    let atype = ALERT_TYPES[typeCode] || "UNKNOWN_" + typeCode;
+    if (atype === "UNKNOWN_TYPE") atype = "UNKNOWN";
+    let subtype = ALERT_SUBTYPES[pInt(info, 2)] || "";
+    if (subtype === "NO_SUBTYPE") subtype = "";
     const rep = msgValue(rt, 3) || new Map();
     const addr = msgValue(rep, 8) || new Map();
     const reportS = pInt(rep, 4);
-    alerts.push({
+    const rtId = pBig(rt, 1);
+    const alert = {
       uuid: pStr(rt, 6),
-      alertId: pInt(rt, 1),
+      alias: rtId ? rtId.toString() : "",
+      alertId: rtId ? Number(rtId) : 0,
       type: atype,
       subtype,
       lat,
@@ -619,9 +665,35 @@ function parseAlerts(batch) {
       street: pStr(addr, 2),
       city: pStr(addr, 3),
       reporter: pStr(rep, 5),
-    });
+    };
+    alerts.push(alert);
+    events.push({ removed: false, alert });
   }
-  return { alerts, removed };
+  return { alerts, removed, events };
+}
+
+function mergeAlertBatch(cache, parsed) {
+  for (const ev of parsed.events || []) {
+    if (ev.removed) {
+      const id = ev.id;
+      for (const [key, a] of cache) {
+        if (key === id || a.uuid === id || a.alias === id || String(a.alertId) === id) {
+          cache.delete(key);
+        }
+      }
+      continue;
+    }
+    const a = ev.alert;
+    if (!a) continue;
+    const key = a.uuid || a.alias || a.type + ":" + a.lat.toFixed(6) + "," + a.lon.toFixed(6);
+    if (!a.uuid) a.uuid = key;
+    cache.set(key, a);
+  }
+  while (cache.size > 1000) {
+    const first = cache.keys().next();
+    if (first.done) break;
+    cache.delete(first.value);
+  }
 }
 
 function classify(type) {
@@ -648,18 +720,25 @@ function toApiAlert(a, src) {
     reporter: a.reporter,
     src,
   };
+  if (src === "trafficjson" && a.alias) out.alias = a.alias;
   if (kind === "camera") out.cam = a.subtype.includes("MOBILE") ? "speed" : "mobile";
   return out;
 }
 
 class WazeClient {
-  constructor(credentials = null, device = null) {
+  constructor(credentials = null, device = null, profile = "wzsabre") {
     this.credentials = credentials;
-    this.device = device || DEVICES[Math.floor(Math.random() * DEVICES.length)];
+    this.profile = profile === "trafficjson" ? "trafficjson" : "wzsabre";
+    this.traffic2 = this.profile === "trafficjson";
+    const list = this.traffic2 ? TESLA_DEVICES : DEVICES;
+    this.device = device || list[Math.floor(Math.random() * list.length)];
     this.sessionId = 0;
     this.secret = "";
     this.seq = 1;
     this.cookies = new Map();
+    this.host = HOST;
+    this.installationId = crypto.randomUUID();
+    this.alertCache = new Map();
   }
 
   nextSeq() {
@@ -673,7 +752,8 @@ class WazeClient {
     }
     let status = 0;
     let buf;
-    const raw = await rawSocketRetry("POST", HOST, path, h, body, UPSTREAM_TIMEOUT_MS, 2, budget);
+    const host = this.host || HOST;
+    const raw = await rawSocketRetry("POST", host, path, h, body, UPSTREAM_TIMEOUT_MS, 2, budget);
     if (raw) {
       status = raw.status;
       buf = raw.body;
@@ -685,7 +765,7 @@ class WazeClient {
       let res;
       if (!takeSubrequest(budget)) throw budgetError(budget);
       try {
-        res = await fetch("https://" + HOST + path, {
+        res = await fetch("https://" + host + path, {
           method: "POST",
           headers: h,
           body,
@@ -723,29 +803,53 @@ class WazeClient {
       fVar(101, Math.round((lon + dlon) * 1e6)),
       fVar(102, Math.round((lat + dlat) * 1e6)),
     );
-    const ci = concat(
-      fVar(1, PROTOCOL_VERSION),
-      fBytes(3, APP_VERSION),
-      fMsg(4, pos),
-      fBytes(5, man),
-      fBytes(6, model),
-      fBytes(11, osv),
-      fBytes(16, "en"),
-      fBytes(17, crypto.randomUUID()),
-      fVar(18, 50),
-      fVar(19, 1),
-      fMsg(24, concat(fVar(1, 2), fVar(2, w), fVar(3, h))),
-      fBytes(25, "en"),
-      fBytes(26, crypto.randomUUID()),
-      fVar(28, Date.now()),
-      fVar(31, 5),
-    );
+    let ci;
+    if (this.traffic2) {
+      ci = concat(
+        fVar(1, PROTOCOL_VERSION),
+        fBytes(3, APP_VERSION),
+        fMsg(4, pos),
+        fBytes(5, man),
+        fBytes(6, model),
+        fBytes(11, osv),
+        fBytes(16, "en"),
+        fBytes(17, this.installationId),
+        fVar(18, 21),
+        fVar(19, 1),
+        fMsg(24, concat(fVar(1, 2), fVar(2, w), fVar(3, h))),
+        fBytes(25, "en"),
+        fBytes(26, crypto.randomUUID()),
+        fVar(28, Date.now()),
+        fVar(30, 0),
+        fVar(31, 5),
+      );
+    } else {
+      ci = concat(
+        fVar(1, PROTOCOL_VERSION),
+        fBytes(3, APP_VERSION),
+        fMsg(4, pos),
+        fBytes(5, man),
+        fBytes(6, model),
+        fBytes(11, osv),
+        fBytes(16, "en"),
+        fBytes(17, crypto.randomUUID()),
+        fVar(18, 50),
+        fVar(19, 1),
+        fMsg(24, concat(fVar(1, 2), fVar(2, w), fVar(3, h))),
+        fBytes(25, "en"),
+        fBytes(26, crypto.randomUUID()),
+        fVar(28, Date.now()),
+        fVar(31, 5),
+      );
+    }
     return protoLine(fMsg(2184, ci));
   }
 
   async register(lat, lon, budget) {
+    if (this.traffic2) this.host = wazeHostFor(lat, lon);
     const body = this.clientInfoLine(lat, lon) + "\n" + protoLine(fMsg(2219, new Uint8Array(0)));
     const headers = {
+      ...(this.traffic2 ? { "Content-Type": "binary/octet-stream" } : {}),
       "User-Agent": APP_VERSION,
       "x-waze-network-version": "3",
       "sequence-number": this.nextSeq(),
@@ -776,6 +880,7 @@ class WazeClient {
       protoLine(fMsg(2744, concat(fMsg(1, cred), fVar(3, 0)))) + "\n" +
       protoLine(fMsg(2108, new Uint8Array(0)));
     const headers = {
+      ...(this.traffic2 ? { "Content-Type": "binary/octet-stream" } : {}),
       "User-Agent": "waze/" + APP_VERSION,
       "cache-control": "no-cache",
       "sequence-number": this.nextSeq(),
@@ -801,6 +906,7 @@ class WazeClient {
         this.secret = pStr(success, 3);
         if (!this.sessionId || !this.secret) throw new WazeError("login: empty session");
         this.seq = 2;
+        if (this.traffic2) this.alertCache.clear();
         return;
       }
       const failure = msgValue(resp, 2);
@@ -815,6 +921,7 @@ class WazeClient {
       concat(fVar(1, this.sessionId), fBytes(2, this.secret), fVar(3, PROTOCOL_VERSION)),
     );
     const headers = {
+      ...(this.traffic2 ? { "Content-Type": "binary/octet-stream" } : {}),
       "User-Agent": APP_VERSION,
       "cache-control": "no-cache",
       "sequence-number": this.nextSeq(),
@@ -852,8 +959,20 @@ class WazeClient {
     return batch;
   }
 
-  queryBox(lonMin, latMin, lonMax, latMax, budget) {
-    return this.command(mapDisplayed([lonMin, latMin, lonMax, latMax]), true, budget);
+  queryBox(lonMin, latMin, lonMax, latMax, budget, lat, lon) {
+    const box = [lonMin, latMin, lonMax, latMax];
+    if (this.traffic2) {
+      const centerLon = lon === undefined ? (lonMin + lonMax) / 2 : lon;
+      const centerLat = lat === undefined ? (latMin + latMax) / 2 : lat;
+      const body = [
+        "SeeMe,1,2,T,T,T,1,-1,1,7",
+        "SetMood,1",
+        "Location," + centerLon + "," + centerLat,
+        mapDisplayed(box),
+      ].join("\n");
+      return this.command(body, true, budget);
+    }
+    return this.command(mapDisplayed(box), true, budget);
   }
 
   handshake(lat, lon, budget) {
@@ -918,37 +1037,43 @@ async function forgetCreds(env) {
 }
 
 const HISTORY_MS = 90000;
-let session = null;
+const sessions = new Map();
 
 // Requests handled concurrently by the same isolate must not open a second
 // Waze session for the same account: a second login invalidates the first
 // session and both requests bounce through relogin until the subrequest
 // budget is gone. Wait for the pooled session instead of racing it.
-async function acquireClient() {
+// wzTesla (trafficjson) and wzSabre use separate sessions because Traffic2.json
+// gives wzTesla its own iPhone identity, regional host and stateful alert merge.
+async function acquireClient(profile = "wzsabre") {
+  const key = profile === "trafficjson" ? "trafficjson" : "wzsabre";
   for (let waited = 0; waited <= 4000; waited += 100) {
     const now = Date.now();
+    let session = sessions.get(key) || null;
     if (!session || now - session.lastUsed > HISTORY_MS) {
-      session = { client: new WazeClient(null), lastUsed: now, busy: true };
-      return { client: session.client, pooled: true, isNew: true };
+      session = { client: new WazeClient(null, null, key), lastUsed: now, busy: true };
+      sessions.set(key, session);
+      return { client: session.client, pooled: true, isNew: true, key };
     }
     if (!session.busy) {
       session.busy = true;
       const isNew = !session.client.sessionId;
-      return { client: session.client, pooled: true, isNew };
+      return { client: session.client, pooled: true, isNew, key };
     }
     await sleep(100);
   }
 
-  return { client: new WazeClient(null), pooled: false, isNew: true };
+  return { client: new WazeClient(null, null, key), pooled: false, isNew: true, key };
 }
 
 function releaseClient(lease, ok) {
+  const session = sessions.get(lease.key);
   if (!lease.pooled || !session || session.client !== lease.client) return;
   if (ok) {
     session.busy = false;
     session.lastUsed = Date.now();
   } else {
-    session = null;
+    sessions.delete(lease.key);
   }
 }
 
@@ -977,6 +1102,7 @@ async function loginOrRegister(client, lat, lon, env, budget) {
 
 async function startSession(client, lat, lon, env, budget) {
   await loginOrRegister(client, lat, lon, env, budget);
+  if (client.traffic2) return;
   try {
     await client.handshake(lat, lon, budget);
   } catch (e) {
@@ -992,7 +1118,7 @@ async function startSession(client, lat, lon, env, budget) {
 async function queryWithRelogin(client, box, lat, lon, env, budget) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      return await client.queryBox(box[0], box[1], box[2], box[3], budget);
+      return await client.queryBox(box[0], box[1], box[2], box[3], budget, lat, lon);
     } catch (e) {
       if (e instanceof SessionExpired && attempt < 2) {
         await startSession(client, lat, lon, env, budget);
@@ -1016,6 +1142,11 @@ function haversineMi(lat1, lon1, lat2, lon2) {
 }
 
 function boxesAround(lat, lon, src) {
+  if (src === "trafficjson") {
+    // Traffic2.json Build session header and commands: MapDisplayed with a
+    // 0.05 degree box around the visitor (the wzTesla recipe).
+    return [[lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05]];
+  }
   const halfLat = RADIUS_MI / 69.0;
   const halfLon = halfLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   let box = [lon - halfLon, lat - halfLat, lon + halfLon, lat + halfLat];
@@ -1032,11 +1163,20 @@ async function fetchWaze(lat, lon, src, env) {
   // Waze account creds also use the Cache API (match/put/delete count as
   // subrequests on the temp account), so leave room for up to 3 cache ops.
   const budget = makeBudget(7);
-  const lease = await acquireClient();
+  const lease = await acquireClient(src);
   const client = lease.client;
   let ok = false;
 
   try {
+    if (client.traffic2) {
+      const host = wazeHostFor(lat, lon);
+      if (client.host !== host) {
+        client.host = host;
+        client.sessionId = 0;
+        client.alertCache.clear();
+      }
+    }
+
     if (lease.isNew || !client.sessionId) {
       await startSession(client, lat, lon, env, budget);
     }
@@ -1059,6 +1199,10 @@ async function fetchWaze(lat, lon, src, env) {
       }
       if (!batch) continue;
       const parsed = parseAlerts(batch);
+      if (client.traffic2) {
+        mergeAlertBatch(client.alertCache, parsed);
+        continue;
+      }
       for (const alert of parsed.alerts) {
         if (!alert.uuid) {
           alert.uuid = alert.type + ":" + alert.lat.toFixed(6) + "," + alert.lon.toFixed(6);
@@ -1067,14 +1211,20 @@ async function fetchWaze(lat, lon, src, env) {
       }
     }
 
-    if (!queries && found.size === 0) {
+    const sourceAlerts = client.traffic2 ? client.alertCache : found;
+    if (!queries && sourceAlerts.size === 0) {
       throw new WazeError(failures[0] || "all viewport queries failed");
     }
 
     const now = Date.now();
     const alerts = [];
     const seenSpots = new Set();
-    for (const raw of found.values()) {
+    for (const raw of sourceAlerts.values()) {
+      if (!raw.uuid) {
+        raw.uuid = client.traffic2 && raw.alias
+          ? raw.alias
+          : raw.type + ":" + raw.lat.toFixed(6) + "," + raw.lon.toFixed(6);
+      }
       const a = toApiAlert(raw, src);
       if (!(a.kind === "police" || a.kind === "traffic" || a.kind === "camera")) continue;
 
