@@ -1981,7 +1981,6 @@ const DRIVESMARTER_LIVE_TYPES = {
   501: "KU_BAND",
   502: "K_BAND",
   503: "KA_BAND",
-  504: "POP",
   505: "LASER",
   506: "STRELKA",
   507: "MULTA_CD",

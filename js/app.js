@@ -1828,6 +1828,7 @@
   function pillBandAllowed(a) {
     if (!a || a.kind !== "radar") return true;
     const sub = String(a.sub || "").toUpperCase();
+    if (sub === "POP") return false;
     if (sub === "X_BAND") return false;
     if (sub === "K_BAND") return Math.round(Number(a.confirmations) || 0) >= 2;
     return true;
@@ -1838,6 +1839,7 @@
     const seen = new Map();
     for (const a of alerts) {
       if (!a || (a.kind !== "radar" && a.kind !== "laser")) continue;
+      if (String(a.sub || "").toUpperCase() === "POP" || Number(a.typeCode) === 504) continue;
       if (!notExpired(a) || seen.has(a.id)) continue;
       seen.set(a.id, a);
     }
@@ -2419,6 +2421,7 @@
     const fresh = [];
     for (const a of shown) {
       if (a.kind !== "radar" && a.kind !== "laser") continue;
+      if (String(a.sub || "").toUpperCase() === "POP" || Number(a.typeCode) === 504) continue;
       const key = pillKey(a);
       if (alertedEnforcement.has(key)) continue;
       const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
