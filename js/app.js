@@ -32,7 +32,7 @@
   const REFRESH_MS = 30000;
   const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
-  const SOURCES = ["trafficjson", "wzsabre", "kaltrix"];
+  const SOURCES = ["trafficjson", "wzsabre"];
   const SOURCE_DEFAULT = "wzsabre";
   const GATE_CODE = "5530";
   const KALTRIX_WS_URL = String(
@@ -145,6 +145,10 @@
       localStorage.setItem(STORE + "src", SOURCE_DEFAULT);
       localStorage.setItem(STORE + "src.default", SOURCE_DEFAULT);
     } catch (e) {  }
+  }
+  if (savedSrc === "kaltrix") {
+    savedSrc = SOURCE_DEFAULT;
+    try { localStorage.setItem(STORE + "src", SOURCE_DEFAULT); } catch (e) {  }
   }
   const savedRadius = Number(localStorage.getItem(STORE + "radius") || FETCH_RADIUS_MI);
   const S = {
@@ -419,7 +423,7 @@
     runCollision();
     lockoutObservePosition(lat, lon);
     lockoutPublishPosition(false);
-    if (S.source === "kaltrix") kxSendSubscribe(false);
+    loadKaltrix(S.pos);
     schedulePositionFetch(source === "manual");
   }
 
@@ -647,7 +651,6 @@
   }
 
   function kaltrixItems() {
-    if (S.source !== "kaltrix") return [];
     const k = S.kx;
     if (!k || !Array.isArray(k.items)) return [];
     return k.items.filter(notExpired);
@@ -664,7 +667,7 @@
     const k = S.kx;
     kxStopPing();
     k.pingTimer = setInterval(() => {
-      if (S.source !== "kaltrix" || !k.ws || k.ws.readyState !== 1) return;
+      if (!k.ws || k.ws.readyState !== 1) return;
       if (k.lastMsgAt && Date.now() - k.lastMsgAt > 45000) {
         try { k.ws.close(); } catch (e) {  }
         return;
@@ -701,21 +704,17 @@
 
   function kxScheduleReconnect() {
     const k = S.kx;
-    if (S.source !== "kaltrix" || k.reconnectTimer) return;
+    if (k.reconnectTimer) return;
     const delay = k.retryDelay || KALTRIX_RECONNECT_MS;
     k.retryDelay = Math.min(KALTRIX_RECONNECT_MAX_MS, Math.round(delay * 1.6));
     k.reconnectTimer = setTimeout(() => {
       k.reconnectTimer = null;
-      if (S.source !== "kaltrix") return;
       kxOpen();
     }, delay);
     updateSourceStatus();
-    updateLive();
-    updateCoverageBanner();
   }
 
   function kxOpen() {
-    if (S.source !== "kaltrix") return;
     const k = S.kx;
     if (k.ws && (k.ws.readyState === 0 || k.ws.readyState === 1)) return;
     if (k.reconnectTimer) {
@@ -725,15 +724,11 @@
     if (typeof WebSocket === "undefined") {
       k.error = "WebSocket unavailable";
       updateSourceStatus();
-      updateLive();
-      updateCoverageBanner();
       return;
     }
     k.connecting = true;
     k.error = null;
     updateSourceStatus();
-    updateLive();
-    updateCoverageBanner();
     let ws;
     try {
       ws = new WebSocket(KALTRIX_WS_URL);
@@ -755,8 +750,6 @@
       kxSendSubscribe(true);
       kxStartPing();
       updateSourceStatus();
-      updateLive();
-      updateCoverageBanner();
     };
     ws.onmessage = (ev) => {
       if (k.ws !== ws) return;
@@ -806,8 +799,6 @@
       if (k.ws !== ws) return;
       k.error = "connection error";
       updateSourceStatus();
-      updateLive();
-      updateCoverageBanner();
     };
     ws.onclose = () => {
       if (k.ws !== ws) return;
@@ -817,14 +808,11 @@
       kxStopPing();
       if (!k.error) k.error = "connection closed";
       updateSourceStatus();
-      updateLive();
-      updateCoverageBanner();
-      if (S.source === "kaltrix") kxScheduleReconnect();
+      kxScheduleReconnect();
     };
   }
 
   function kxEnsureStarted() {
-    if (S.source !== "kaltrix") return;
     const k = S.kx;
     if (k.ws && (k.ws.readyState === 0 || k.ws.readyState === 1)) return;
     if (k.reconnectTimer) {
@@ -879,7 +867,7 @@
 
   async function loadKaltrixCameras(center) {
     const k = S.kx;
-    if (S.source !== "kaltrix" || !WORKER_URL || !center) return;
+    if (!WORKER_URL || !center) return;
     if (!S.layers.speed && !S.layers.red) return;
     if (k.camsUnavailable || k.camsFetching) return;
     if (k.camsAt && Date.now() - k.camsAt < 30000) return;
@@ -920,10 +908,18 @@
       updateCounts();
       updateSourceStatus();
     } catch (e) {
-      if (S.source === "kaltrix") k.camsError = String((e && e.message) || e);
+      k.camsError = String((e && e.message) || e);
     } finally {
       k.camsFetching = false;
     }
+  }
+
+  function loadKaltrix(center) {
+    if (!center) return;
+    kxEnsureStarted();
+    kxSendSubscribe(false);
+    loadKaltrixCameras(center);
+    updateSourceStatus();
   }
 
   async function loadFeed() {
@@ -935,15 +931,8 @@
     loadDriveSmarter(center);
 
     loadFlights(center);
+    loadKaltrix(center);
 
-    if (S.source === "kaltrix") {
-      kxEnsureStarted();
-      kxSendSubscribe(false);
-      loadKaltrixCameras(center);
-      updateLive();
-      updateSourceStatus();
-      return;
-    }
     if (!WORKER_URL) { updateLive(); return; }
     if (S.fetching) return;
 
@@ -1484,35 +1473,31 @@
     const box = $("sourceStatus");
     if (!box) return;
     const srcName = SRC_LABEL[S.source] || S.source;
-    let html;
-    if (S.source === "kaltrix") {
-      html = kaltrixChip();
+    let lvl = "warn";
+    let desc = "waiting";
+    if (!WORKER_URL) {
+      lvl = "off"; desc = "not configured";
+    } else if (!S.pos) {
+      lvl = "warn"; desc = "waiting for location";
+    } else if (S.fetchError) {
+      lvl = !S.feed || !S.feedAt ? "off" : "warn";
+      desc = S.feed && S.feedAt ? "error · retrying" : "retrying";
+    } else if (S.fetching) {
+      lvl = S.feed ? "ok" : "warn";
+      desc = S.feed ? "refreshing…" : "connecting…";
+    } else if (S.feed && S.feedAt) {
+      const age = Math.max(0, Date.now() - S.feedAt);
+      lvl = age < 90000 ? "ok" : "warn";
+      desc = "live · " + ageShort(age);
     } else {
-      let lvl = "warn";
-      let desc = "waiting";
-      if (!WORKER_URL) {
-        lvl = "off"; desc = "not configured";
-      } else if (!S.pos) {
-        lvl = "warn"; desc = "waiting for location";
-      } else if (S.fetchError) {
-        lvl = !S.feed || !S.feedAt ? "off" : "warn";
-        desc = S.feed && S.feedAt ? "error · retrying" : "retrying";
-      } else if (S.fetching) {
-        lvl = S.feed ? "ok" : "warn";
-        desc = S.feed ? "refreshing…" : "connecting…";
-      } else if (S.feed && S.feedAt) {
-        const age = Math.max(0, Date.now() - S.feedAt);
-        lvl = age < 90000 ? "ok" : "warn";
-        desc = "live · " + ageShort(age);
-      } else {
-        lvl = "warn"; desc = "waiting";
-      }
-      html = sourceChip(lvl, srcName, desc, "alerts");
+      lvl = "warn"; desc = "waiting";
     }
+    let html = sourceChip(lvl, srcName, desc, "alerts");
     html += gmapsChip();
     html += appleChip();
     html += dsChip();
     html += flightsChip();
+    html += kaltrixChip();
     if (S.layers.speed || S.layers.red) {
       if (S.cams && S.cams.cams) {
         html += sourceChip("ok", "ExCam", S.cams.cams.length.toLocaleString("en-US") + " cams", "cameras");
@@ -1527,18 +1512,6 @@
 
   function updateLive() {
     updateSourceStatus();
-    if (S.source === "kaltrix") {
-      const k = S.kx;
-      if (k.connected) {
-        const age = k.lastMsgAt ? Math.max(0, Date.now() - k.lastMsgAt) : 0;
-        if (age < 50000) setLive("ok", "Live · Kaltrix · updated " + ageShort(age));
-        else if (age < 300000) setLive("warn", "Live · Kaltrix · updated " + ageShort(age));
-        else setLive("off", "Kaltrix · updated " + ageShort(age));
-      } else if (k.connecting) setLive("warn", "Connecting to Kaltrix…");
-      else if (k.error) setLive("warn", "Kaltrix retrying…");
-      else setLive("warn", "Waiting…");
-      return;
-    }
     if (!WORKER_URL) { setLive("off", "Not configured"); return; }
     if (!S.pos) { setLive("warn", "Waiting for location"); return; }
     if (S.fetching && !S.feed) { setLive("warn", "Fetching…"); return; }
@@ -1564,7 +1537,7 @@
   function policeItems() {
     const out = [];
     if (S.feed) out.push(...S.feed.alerts.filter((a) => a.kind === "police" && notExpired(a)));
-    if (S.source === "kaltrix") out.push(...kaltrixItems().filter((a) => a.kind === "police"));
+    out.push(...kaltrixItems().filter((a) => a.kind === "police"));
     return out;
   }
 
@@ -2406,9 +2379,7 @@
     const list = [];
     list.push(...flightItems());
     if (S.layers.police) list.push(...policeItems());
-    if (S.source === "kaltrix") {
-      list.push(...kaltrixItems().filter((a) => a.kind === "radar" || a.kind === "laser"));
-    }
+    list.push(...kaltrixItems().filter((a) => a.kind === "radar" || a.kind === "laser"));
     if (S.layers.ds) {
       list.push(...driveSmarterItems());
       list.push(...defenderItems());
@@ -2549,7 +2520,7 @@
       if (!cameraLayer || !map) return;
       cameraLayer.clearLayers();
       const exCams = S.cams && Array.isArray(S.cams.cams) ? S.cams.cams : [];
-      const kxCams = S.source === "kaltrix" && S.kx && Array.isArray(S.kx.cams) ? S.kx.cams : [];
+      const kxCams = S.kx && Array.isArray(S.kx.cams) ? S.kx.cams : [];
       if (!exCams.length && !kxCams.length) return;
       if (!S.layers.speed && !S.layers.red) return;
       const cams = exCams.slice();
@@ -2618,7 +2589,7 @@
         if (d < bestD) { bestD = d; best = [cam[0], cam[1]]; }
       }
     }
-    if (S.source === "kaltrix" && S.kx && Array.isArray(S.kx.cams)) {
+    if (S.kx && Array.isArray(S.kx.cams)) {
       for (const cam of S.kx.cams) {
         const flags = cam[2];
         if ((flags & 1) && !S.layers.speed) continue;
@@ -2676,11 +2647,9 @@
     const items = [];
     items.push(...flightItems());
     if (S.layers.police) items.push(...policeItems());
-    if (S.source === "kaltrix") {
-      items.push(...kaltrixItems().filter((a) =>
-        a.kind === "laser" || (a.kind === "radar" && pillBandAllowed(a))
-      ));
-    }
+    items.push(...kaltrixItems().filter((a) =>
+      a.kind === "laser" || (a.kind === "radar" && pillBandAllowed(a))
+    ));
     if (S.layers.ds) {
       items.push(...driveSmarterItems().filter(pillBandAllowed));
       items.push(...defenderItems());
@@ -2854,7 +2823,7 @@
     if (!S.pos) return;
     const fresh = [];
     for (const a of shown) {
-      if (a.kind !== "police") continue;
+      if (a.kind !== "police" || a.src === "kaltrix") continue;
       const key = pillKey(a);
       if (alertedPolice.has(key)) continue;
       const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
@@ -2957,18 +2926,24 @@
     const fresh = [];
     for (const a of shown) {
       if (a.src !== "kaltrix") continue;
-      if (a.kind !== "radar" && a.kind !== "laser") continue;
+      if (a.kind !== "radar" && a.kind !== "laser" && a.kind !== "police") continue;
       const key = pillKey(a);
       if (alertedKaltrix.has(key)) continue;
       const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
-      if (dist > OTHER_ALERT_MI) continue;
+      const limitMi = a.kind === "police" ? POLICE_ALERT_MI : OTHER_ALERT_MI;
+      if (dist > limitMi) continue;
       alertedKaltrix.add(key);
       fresh.push({ a, dist });
     }
     if (!fresh.length) return;
     fresh.sort((x, y) => x.dist - y.dist);
     if (S.sound) chime();
-    if (S.voice) speakText(fresh.map((f) => kaltrixSpeech(f.a, f.dist)).join(" "));
+    if (S.voice) {
+      speakText(fresh.map((f) => {
+        const line = f.a.kind === "police" ? policeSpeech(f.a, f.dist) : kaltrixSpeech(f.a, f.dist);
+        return line;
+      }).join(" "));
+    }
   }
 
   // Voice output. Tesla's Chromium exposes speechSynthesis but commonly has
@@ -3198,7 +3173,7 @@
         if (!b || b.contains([c.lat, c.lon])) cams++;
       }
     }
-    if (S.source === "kaltrix" && S.kx && Array.isArray(S.kx.cams)) {
+    if (S.kx && Array.isArray(S.kx.cams)) {
       for (const c of S.kx.cams) {
         const flags = c[2];
         if ((flags & 1) && !S.layers.speed) continue;
@@ -3232,23 +3207,6 @@
       document.body.classList.toggle("has-banner", on);
     };
 
-    if (S.source === "kaltrix") {
-      if (!S.pos) { setBanner(false); return; }
-      const k = S.kx;
-      if (k.error && !k.connected) {
-        setBanner(true);
-        $("coverageText").textContent = "Kaltrix connection failed: " + String(k.error) + ". Retrying.";
-        setBannerLink("Retry", "#", (e) => {
-          e.preventDefault();
-          k.retryDelay = 0;
-          if (k.reconnectTimer) { clearTimeout(k.reconnectTimer); k.reconnectTimer = null; }
-          kxOpen();
-        });
-      } else {
-        setBanner(false);
-      }
-      return;
-    }
     if (!WORKER_URL) {
       setBanner(true);
       $("coverageText").textContent = "Not configured.";
@@ -3289,7 +3247,6 @@
       return;
     }
 
-    if (S.source === "kaltrix" || src === "kaltrix") kxStop(true);
     S.source = src;
     store("src", src);
     activeRequest++;
@@ -3305,7 +3262,6 @@
     alertedPolice.clear();
     alertedTraffic.clear();
     alertedEnforcement.clear();
-    alertedKaltrix.clear();
     lastPills = new Set();
     updateSourceUI();
     rebuildAll();
@@ -3350,7 +3306,7 @@
     store("l." + name, on ? "1" : "0");
     if (name === "speed" || name === "red") {
       refreshCameras();
-      if (on && S.source === "kaltrix" && S.pos) loadKaltrixCameras(S.pos);
+      if (on && S.pos) loadKaltrixCameras(S.pos);
     }
     rebuildAlerts();
     updatePills(true);
@@ -3363,7 +3319,7 @@
     S.radiusMi = mi === 3 ? 3 : FETCH_RADIUS_MI;
     store("radius", S.radiusMi);
     if (radiusCircle) radiusCircle.setRadius(S.radiusMi * MI);
-    if (S.source === "kaltrix") kxSendSubscribe(false);
+    kxSendSubscribe(false);
     updateSourceUI();
     updatePills(true);
   }
@@ -3460,20 +3416,16 @@
       if (document.hidden) return;
       v1MqttKick();
       v1Refresh();
-      if (S.source === "kaltrix") {
-        if (!S.kx.ws) kxEnsureStarted();
-        else kxSendSubscribe(true);
-      }
+      if (!S.kx.ws) kxEnsureStarted();
+      else kxSendSubscribe(true);
       if (!S.pos) return;
       if (Date.now() - S.lastFetchStart >= REFRESH_MS - 1000) loadFeed();
       if (WORKER_URL && !v1InFlight) loadV1();
     });
     window.addEventListener("online", () => {
       v1MqttKick();
-      if (S.source === "kaltrix") {
-        if (!S.kx.ws) kxEnsureStarted();
-        else kxSendSubscribe(true);
-      }
+      if (!S.kx.ws) kxEnsureStarted();
+      else kxSendSubscribe(true);
       if (S.pos) loadFeed();
     });
     window.addEventListener("pageshow", () => {
@@ -3523,10 +3475,8 @@
       updateSourceUI();
       v1Refresh();
       lockoutPublishPosition(false);
-      if (S.source === "kaltrix") {
-        kxSendSubscribe(false);
-        rebuildAlerts();
-      }
+      kxSendSubscribe(false);
+      rebuildAlerts();
       if (S.pos) updatePills(false);
     }, 5000);
 
