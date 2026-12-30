@@ -2728,6 +2728,91 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
   return out;
 }
 
+const KALTRIX_CAMERAS_URL = "https://kaltrix-server.onrender.com/nav/cameras";
+const KALTRIX_TIMEOUT_MS = 18000;
+
+async function fetchKaltrixCameras(lat, lon) {
+  const budget = makeBudget();
+  const body = JSON.stringify({ near: { latitude: lat, longitude: lon } });
+  const headers = {
+    "content-type": "application/json",
+    "accept": "application/json",
+    "origin": "https://kaltrix.app",
+    "user-agent": "Kaltrix/1.5.5",
+  };
+  let status = 0;
+  let text = "";
+  try {
+    let raw = null;
+    try {
+      raw = await rawSocketRetry("POST", "kaltrix-server.onrender.com", "/nav/cameras", headers, body, KALTRIX_TIMEOUT_MS, 2, budget);
+    } catch (e) {
+      raw = null;
+    }
+    if (raw) {
+      status = raw.status;
+      text = decoder.decode(raw.body);
+    } else {
+      if (!takeSubrequest(budget)) throw new Error("subrequest budget exhausted");
+      const res = await fetch(KALTRIX_CAMERAS_URL, {
+        method: "POST",
+        headers,
+        body,
+        signal: timeoutSignal(KALTRIX_TIMEOUT_MS),
+      });
+      status = res.status;
+      text = await res.text();
+    }
+  } catch (e) {
+    const aborted = e && (e.name === "AbortError" || e.name === "TimeoutError" || /timeout/i.test(String(e.message || "")));
+    const err = new Error(aborted ? "Kaltrix request timed out" : "Kaltrix request failed");
+    err.code = aborted ? "timeout" : "upstream";
+    throw err;
+  }
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch (e) {
+    data = null;
+  }
+  if (status < 200 || status >= 300) {
+    const err = new Error("Kaltrix HTTP " + status);
+    err.code = "upstream";
+    throw err;
+  }
+  const rawCams = data && Array.isArray(data.cameras) ? data.cameras : [];
+  const cameras = [];
+  const seen = new Set();
+  for (const c of rawCams) {
+    if (!c || typeof c !== "object") continue;
+    const plat = Number(c.latitude != null ? c.latitude : c.lat);
+    const plon = Number(c.longitude != null ? c.longitude : c.lng != null ? c.lng : c.lon);
+    if (!Number.isFinite(plat) || !Number.isFinite(plon) || Math.abs(plat) > 90 || Math.abs(plon) > 180) continue;
+    if (Math.abs(plat) < 1e-6 && Math.abs(plon) < 1e-6) continue;
+    if (haversineMi(lat, lon, plat, plon) > RADIUS_MI + 1) continue;
+    const kind = String(c.type || "").toLowerCase() === "speed" ? "speed" : "red";
+    const key = kind + ":" + plat.toFixed(5) + "," + plon.toFixed(5);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const out = {
+      type: kind,
+      latitude: Math.round(plat * 1e6) / 1e6,
+      longitude: Math.round(plon * 1e6) / 1e6,
+    };
+    if (c.speedLimit != null && Number.isFinite(Number(c.speedLimit))) out.speedLimit = Number(c.speedLimit);
+    if (typeof c.name === "string" && c.name.trim()) out.name = c.name.trim().slice(0, 120);
+    if (typeof c.road === "string" && c.road.trim()) out.road = c.road.trim().slice(0, 120);
+    cameras.push(out);
+  }
+  return {
+    cameras,
+    total: cameras.length,
+    source: "kaltrix",
+    mode: "cameras",
+    center: { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 },
+  };
+}
+
 async function handleApi(request, env) {
   const url = new URL(request.url);
   let lat;
@@ -2751,7 +2836,7 @@ async function handleApi(request, env) {
     return json({ ok: false, error: "method_not_allowed" }, 405);
   }
 
-  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps" && src !== "leoflights" && src !== "drivesmarter") {
+  if (src !== "wzsabre" && src !== "trafficjson" && src !== "gmaps" && src !== "applemaps" && src !== "leoflights" && src !== "drivesmarter" && src !== "kaltrixcameras") {
     return json({ ok: false, error: "bad_source" }, 400);
   }
   const hasPos = url.searchParams.get("lat") !== null || request.method === "POST";
@@ -2765,6 +2850,7 @@ async function handleApi(request, env) {
       : src === "applemaps" ? await fetchAppleTraffic(lat, lon)
       : src === "leoflights" ? await fetchFlightAlerts(lat, lon)
       : src === "drivesmarter" ? await fetchDriveSmarterAlerts(lat, lon, env)
+      : src === "kaltrixcameras" ? await fetchKaltrixCameras(lat, lon)
       : await fetchWaze(lat, lon, src, env);
     return json({
       ok: true,

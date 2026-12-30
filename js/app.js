@@ -32,9 +32,19 @@
   const REFRESH_MS = 30000;
   const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
-  const SOURCES = ["trafficjson", "wzsabre"];
+  const SOURCES = ["trafficjson", "wzsabre", "kaltrix"];
   const SOURCE_DEFAULT = "wzsabre";
   const GATE_CODE = "5530";
+  const KALTRIX_WS_URL = String(
+    URL_PARAMS.get("kxws") ||
+    (window.SENTINEL_CONFIG && window.SENTINEL_CONFIG.kaltrixWsUrl) ||
+    "wss://kaltrix-server.onrender.com/ws"
+  );
+  const KALTRIX_PING_MS = 20000;
+  const KALTRIX_RECONNECT_MS = 2000;
+  const KALTRIX_RECONNECT_MAX_MS = 15000;
+  const KALTRIX_RADAR_TTL_MS = 720000;
+  const KALTRIX_LASER_TTL_MS = 270000;
 
   const TYPE_LABEL = {
     POLICE_VISIBLE: "Police visible",
@@ -77,6 +87,7 @@
     APPLE_ROAD_CLOSURE: "Road closure",
     APPLE_AREA_INCIDENT: "Area incident",
     APPLE_OTHER: "Traffic incident",
+    KALTRIX_PATROL: "Police patrol",
   };
 
   const SRC_LABEL = {
@@ -87,6 +98,7 @@
     applemaps: "Apple Maps",
     leoflights: "LEO flights",
     excam: "ExCam",
+    kaltrix: "Kaltrix",
   };
 
   const DS_BAND_LABEL = {
@@ -150,6 +162,14 @@
 
     v1: { data: null, at: 0, error: null, lastRaw: "", mqtt: null, mqttAt: 0, mqttLive: null, mqttLiveAt: 0, lastView: "", httpUnsupported: false },
     flights: { data: null, at: 0, error: null, fetching: false, center: null, lastAttempt: 0, retryTimer: null, retryDelay: 0 },
+    kx: {
+      ws: null, connected: false, connecting: false, error: null,
+      lastMsgAt: 0, lastOpenAt: 0, at: 0, sig: "",
+      center: null, radiusMeters: 0,
+      items: [], clusters: [], corridors: [], aerial: [], hazards: [],
+      reconnectTimer: null, pingTimer: null, retryDelay: 0,
+      cams: [], camsAt: 0, camsFetching: false, camsUnavailable: false, camsError: null, camsCenter: null,
+    },
     cams: null,
     camsAt: 0,
     camsError: false,
@@ -190,6 +210,7 @@
   let alertedFlights = new Set();
   let alertedTraffic = new Set();
   let alertedEnforcement = new Set();
+  let alertedKaltrix = new Set();
   let v1KaActive = new Set();
   const v1KaSpokenAt = new Map();
   let audioCtx = null;
@@ -398,6 +419,7 @@
     runCollision();
     lockoutObservePosition(lat, lon);
     lockoutPublishPosition(false);
+    if (S.source === "kaltrix") kxSendSubscribe(false);
     schedulePositionFetch(source === "manual");
   }
 
@@ -513,8 +535,399 @@
     }, 1000);
   }
 
+  // ------------------------------------------------------- Kaltrix source ---
+  function kxTimeMs(v, fallback) {
+    if (v == null || v === "") return fallback;
+    if (typeof v === "string" && !/^\d+(\.\d+)?$/.test(v.trim())) {
+      const p = Date.parse(v);
+      return Number.isFinite(p) ? p : fallback;
+    }
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+  }
+
+  function kxPoint(p) {
+    if (!p) return null;
+    let lat, lon;
+    if (Array.isArray(p)) {
+      lat = Number(p[0]);
+      lon = Number(p[1]);
+    } else if (typeof p === "object") {
+      lat = Number(p.latitude != null ? p.latitude : p.lat);
+      lon = Number(p.longitude != null ? p.longitude : p.lng != null ? p.lng : p.lon);
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+    if (Math.abs(lat) < 1e-7 && Math.abs(lon) < 1e-7) return null;
+    return { lat, lon };
+  }
+
+  function kxPathMid(path) {
+    if (!Array.isArray(path) || !path.length) return null;
+    return kxPoint(path[Math.floor(path.length / 2)]);
+  }
+
+  function kxConfidence(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return null;
+    const pct = n <= 1 ? n * 100 : n;
+    return Math.round(Math.max(0, Math.min(100, pct)));
+  }
+
+  function kxItemFromCluster(c, at, corridor) {
+    if (!c || typeof c !== "object") return null;
+    const p = corridor ? kxPathMid(c.path) : kxPoint(c.center);
+    if (!p) return null;
+    const bandRaw = String(c.band || (corridor ? "Laser" : "")).trim();
+    const bl = bandRaw.toLowerCase();
+    const laser = bl === "laser" || bl === "lidar" || bl === "l" || (!bandRaw && corridor);
+    let sub = laser ? "LASER"
+      : bl === "ka" ? "KA_BAND"
+      : bl === "k" ? "K_BAND"
+      : bl === "x" ? "X_BAND"
+      : bl ? bl.toUpperCase() + "_BAND" : "KA_BAND";
+    const rawKind = String(c.kind || c.sourceKind || "").trim().toLowerCase();
+    const police = !laser && (rawKind === "moving" || rawKind === "police" || rawKind === "patrol");
+    const kind = police ? "police" : laser ? "laser" : "radar";
+    if (police) sub = "KALTRIX_PATROL";
+    const now = Date.now();
+    const atMs = Number.isFinite(at) && at > 0 ? at : now;
+    const lastSeen = kxTimeMs(c.lastSeen != null ? c.lastSeen : c.updatedAt, kxTimeMs(c.firstSeen, atMs));
+    const ttl = laser ? KALTRIX_LASER_TTL_MS : KALTRIX_RADAR_TTL_MS;
+    const rawId = c.id != null && String(c.id).trim() !== ""
+      ? String(c.id).trim()
+      : [corridor ? "c" : "k", bandRaw || "x", p.lat.toFixed(4), p.lon.toFixed(4)].join("-");
+    const contributors = Array.isArray(c.contributors) ? c.contributors.length : 0;
+    const reportCount = Math.round(Number(c.reportCount) || 0);
+    const confirmations = Math.max(1, reportCount || contributors || (corridor ? 2 : 1));
+    const out = {
+      id: "kx:" + (corridor ? "c:" : "k:") + rawId,
+      sourceAlertId: rawId,
+      kind,
+      cls: kind === "police" ? "POLICE" : kind === "laser" ? "LASER" : "RADAR",
+      sub,
+      subtype: sub,
+      lat: p.lat,
+      lon: p.lon,
+      t: lastSeen,
+      observedAt: lastSeen,
+      firstSeen: kxTimeMs(c.firstSeen, lastSeen),
+      lastSeen,
+      expiresAt: lastSeen + ttl,
+      thumbs: confirmations,
+      confidence: kxConfidence(c.confidence),
+      confirmations,
+      src: "kaltrix",
+      band: bandRaw || (laser ? "Laser" : ""),
+    };
+    const radius = Number(c.radiusMeters != null ? c.radiusMeters : c.widthMeters);
+    if (Number.isFinite(radius) && radius > 0) out.radiusMeters = radius;
+    const road = c.road || c.street || c.roadName;
+    if (typeof road === "string" && road.trim()) out.street = road.trim();
+    const dir = Number(c.heading != null ? c.heading : c.direction);
+    if (Number.isFinite(dir)) out.direction = dir;
+    return out;
+  }
+
+  function kxMapClusters(msg, at) {
+    const out = [];
+    const seen = new Set();
+    for (const c of Array.isArray(msg.clusters) ? msg.clusters : []) {
+      const a = kxItemFromCluster(c, at, false);
+      if (a && !seen.has(a.id)) { seen.add(a.id); out.push(a); }
+    }
+    for (const c of Array.isArray(msg.corridors) ? msg.corridors : []) {
+      const a = kxItemFromCluster(c, at, true);
+      if (a && !seen.has(a.id)) { seen.add(a.id); out.push(a); }
+    }
+    return out;
+  }
+
+  function kaltrixItems() {
+    if (S.source !== "kaltrix") return [];
+    const k = S.kx;
+    if (!k || !Array.isArray(k.items)) return [];
+    return k.items.filter(notExpired);
+  }
+
+  function kxStopPing() {
+    if (S.kx.pingTimer) {
+      clearInterval(S.kx.pingTimer);
+      S.kx.pingTimer = null;
+    }
+  }
+
+  function kxStartPing() {
+    const k = S.kx;
+    kxStopPing();
+    k.pingTimer = setInterval(() => {
+      if (S.source !== "kaltrix" || !k.ws || k.ws.readyState !== 1) return;
+      if (k.lastMsgAt && Date.now() - k.lastMsgAt > 45000) {
+        try { k.ws.close(); } catch (e) {  }
+        return;
+      }
+      try { k.ws.send(JSON.stringify({ type: "ping", at: Date.now() })); } catch (e) {  }
+    }, KALTRIX_PING_MS);
+  }
+
+  function kxSendSubscribe(force) {
+    const k = S.kx;
+    if (!k.ws || k.ws.readyState !== 1) return;
+    let lat, lon;
+    if (S.pos) {
+      lat = S.pos.lat; lon = S.pos.lon;
+    } else if (map) {
+      const c = map.getCenter();
+      lat = c.lat; lon = c.lng;
+    } else {
+      return;
+    }
+    const radius = Math.round(Math.max(S.radiusMi * MI * 2, 16093));
+    const cur = k.center;
+    const moved = cur ? hav(cur.latitude, cur.longitude, lat, lon) : Infinity;
+    if (!force && k.radiusMeters === radius && moved < 0.3) return;
+    k.center = { latitude: lat, longitude: lon };
+    k.radiusMeters = radius;
+    try {
+      k.ws.send(JSON.stringify({
+        type: "subscribe",
+        viewport: { center: { latitude: lat, longitude: lon }, radiusMeters: radius },
+      }));
+    } catch (e) {  }
+  }
+
+  function kxScheduleReconnect() {
+    const k = S.kx;
+    if (S.source !== "kaltrix" || k.reconnectTimer) return;
+    const delay = k.retryDelay || KALTRIX_RECONNECT_MS;
+    k.retryDelay = Math.min(KALTRIX_RECONNECT_MAX_MS, Math.round(delay * 1.6));
+    k.reconnectTimer = setTimeout(() => {
+      k.reconnectTimer = null;
+      if (S.source !== "kaltrix") return;
+      kxOpen();
+    }, delay);
+    updateSourceStatus();
+    updateLive();
+    updateCoverageBanner();
+  }
+
+  function kxOpen() {
+    if (S.source !== "kaltrix") return;
+    const k = S.kx;
+    if (k.ws && (k.ws.readyState === 0 || k.ws.readyState === 1)) return;
+    if (k.reconnectTimer) {
+      clearTimeout(k.reconnectTimer);
+      k.reconnectTimer = null;
+    }
+    if (typeof WebSocket === "undefined") {
+      k.error = "WebSocket unavailable";
+      updateSourceStatus();
+      updateLive();
+      updateCoverageBanner();
+      return;
+    }
+    k.connecting = true;
+    k.error = null;
+    updateSourceStatus();
+    updateLive();
+    updateCoverageBanner();
+    let ws;
+    try {
+      ws = new WebSocket(KALTRIX_WS_URL);
+    } catch (e) {
+      k.connecting = false;
+      k.error = String((e && e.message) || e || "connect failed");
+      kxScheduleReconnect();
+      return;
+    }
+    k.ws = ws;
+    ws.onopen = () => {
+      if (k.ws !== ws) { try { ws.close(); } catch (e) {  } return; }
+      k.connecting = false;
+      k.connected = true;
+      k.error = null;
+      k.lastOpenAt = Date.now();
+      k.lastMsgAt = Date.now();
+      k.center = null;
+      kxSendSubscribe(true);
+      kxStartPing();
+      updateSourceStatus();
+      updateLive();
+      updateCoverageBanner();
+    };
+    ws.onmessage = (ev) => {
+      if (k.ws !== ws) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (!msg || typeof msg !== "object") return;
+      k.lastMsgAt = Date.now();
+      k.connected = true;
+      k.connecting = false;
+      k.error = null;
+      k.retryDelay = 0;
+      if (msg.type === "pong" || msg.type === "hello") {
+        updateSourceStatus();
+        return;
+      }
+      if (msg.type === "clusters") {
+        const at = kxTimeMs(msg.at, Date.now());
+        const clusters = Array.isArray(msg.clusters) ? msg.clusters : [];
+        const corridors = Array.isArray(msg.corridors) ? msg.corridors : [];
+        const sig = JSON.stringify([clusters, corridors]);
+        k.at = at;
+        if (sig !== k.sig) {
+          k.sig = sig;
+          k.clusters = clusters;
+          k.corridors = corridors;
+          k.items = kxMapClusters(msg, at);
+          rebuildAll();
+        } else {
+          updateSourceStatus();
+        }
+        return;
+      }
+      if (msg.type === "aerial") {
+        k.aerial = Array.isArray(msg.zones) ? msg.zones : [];
+        return;
+      }
+      if (msg.type === "hazards") {
+        k.hazards = Array.isArray(msg.hazards) ? msg.hazards : [];
+        return;
+      }
+      if (msg.type === "incidents") {
+        k.incidents = Array.isArray(msg.incidents) ? msg.incidents : [];
+        return;
+      }
+    };
+    ws.onerror = () => {
+      if (k.ws !== ws) return;
+      k.error = "connection error";
+      updateSourceStatus();
+      updateLive();
+      updateCoverageBanner();
+    };
+    ws.onclose = () => {
+      if (k.ws !== ws) return;
+      k.ws = null;
+      k.connected = false;
+      k.connecting = false;
+      kxStopPing();
+      if (!k.error) k.error = "connection closed";
+      updateSourceStatus();
+      updateLive();
+      updateCoverageBanner();
+      if (S.source === "kaltrix") kxScheduleReconnect();
+    };
+  }
+
+  function kxEnsureStarted() {
+    if (S.source !== "kaltrix") return;
+    const k = S.kx;
+    if (k.ws && (k.ws.readyState === 0 || k.ws.readyState === 1)) return;
+    if (k.reconnectTimer) {
+      clearTimeout(k.reconnectTimer);
+      k.reconnectTimer = null;
+    }
+    k.retryDelay = 0;
+    kxOpen();
+  }
+
+  function kxStop(clear) {
+    const k = S.kx;
+    if (k.reconnectTimer) {
+      clearTimeout(k.reconnectTimer);
+      k.reconnectTimer = null;
+    }
+    kxStopPing();
+    const ws = k.ws;
+    k.ws = null;
+    k.connected = false;
+    k.connecting = false;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try { ws.close(); } catch (e) {  }
+    }
+    if (clear) {
+      k.error = null;
+      k.lastMsgAt = 0;
+      k.lastOpenAt = 0;
+      k.at = 0;
+      k.sig = "";
+      k.center = null;
+      k.radiusMeters = 0;
+      k.items = [];
+      k.clusters = [];
+      k.corridors = [];
+      k.aerial = [];
+      k.hazards = [];
+      k.incidents = [];
+      k.retryDelay = 0;
+      k.cams = [];
+      k.camsAt = 0;
+      k.camsFetching = false;
+      k.camsUnavailable = false;
+      k.camsError = null;
+      k.camsCenter = null;
+    }
+  }
+
+  async function loadKaltrixCameras(center) {
+    const k = S.kx;
+    if (S.source !== "kaltrix" || !WORKER_URL || !center) return;
+    if (!S.layers.speed && !S.layers.red) return;
+    if (k.camsUnavailable || k.camsFetching) return;
+    if (k.camsAt && Date.now() - k.camsAt < 30000) return;
+    const cur = k.camsCenter;
+    if (cur && k.camsAt && hav(cur.lat, cur.lon, center.lat, center.lon) / 1609.344 < 0.75) return;
+    k.camsFetching = true;
+    k.camsError = null;
+    try {
+      const res = await fetch(WORKER_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src: "kaltrixcameras" }),
+        cache: "no-store",
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) {  }
+      if (res.status === 400 && data && data.error === "bad_source") {
+        k.camsUnavailable = true;
+        return;
+      }
+      if (!res.ok || !data || !data.ok || !Array.isArray(data.cameras)) {
+        throw new Error((data && (data.message || data.error)) || ("Kaltrix cameras HTTP " + res.status));
+      }
+      const cams = [];
+      for (const c of data.cameras) {
+        const p = kxPoint(c);
+        if (!p) continue;
+        const type = String((c && c.type) || "").toLowerCase();
+        const flags = type === "speed" ? 1 : 2;
+        const limit = Number(c && (c.speedLimitMph != null ? c.speedLimitMph : c.speedLimit)) || 0;
+        cams.push([p.lat, p.lon, flags, limit, c && typeof c.name === "string" ? c.name : ""]);
+      }
+      k.cams = cams;
+      k.camsAt = Date.now();
+      k.camsCenter = center;
+      k.camsError = null;
+      refreshCameras();
+      updateCounts();
+      updateSourceStatus();
+    } catch (e) {
+      if (S.source === "kaltrix") k.camsError = String((e && e.message) || e);
+    } finally {
+      k.camsFetching = false;
+    }
+  }
+
   async function loadFeed() {
-    if (!WORKER_URL || !S.pos) { updateLive(); return; }
+    if (!S.pos) { updateLive(); return; }
     const center = { lat: S.pos.lat, lon: S.pos.lon };
 
     loadGmaps(center);
@@ -522,6 +935,16 @@
     loadDriveSmarter(center);
 
     loadFlights(center);
+
+    if (S.source === "kaltrix") {
+      kxEnsureStarted();
+      kxSendSubscribe(false);
+      loadKaltrixCameras(center);
+      updateLive();
+      updateSourceStatus();
+      return;
+    }
+    if (!WORKER_URL) { updateLive(); return; }
     if (S.fetching) return;
 
     const reqId = ++activeRequest;
@@ -1036,30 +1459,56 @@
     return sourceChip(lvl, "VASCAR", desc, "flights");
   }
 
+  function kaltrixChip() {
+    const k = S.kx;
+    let lvl = "warn";
+    let desc = "waiting";
+    if (!S.pos) {
+      lvl = "warn"; desc = "waiting for location";
+    } else if (k.connected) {
+      const age = k.lastMsgAt ? Math.max(0, Date.now() - k.lastMsgAt) : 0;
+      lvl = age < 60000 ? "ok" : "warn";
+      desc = "live · " + (k.lastMsgAt ? ageShort(age) : "connected");
+      const n = kaltrixItems().length;
+      if (n) desc += " · " + n;
+      if (k.cams && k.cams.length) desc += " · " + k.cams.length + " cams";
+    } else if (k.connecting) {
+      lvl = "warn"; desc = "connecting…";
+    } else if (k.error) {
+      lvl = "off"; desc = "unavailable · retrying";
+    }
+    return sourceChip(lvl, SRC_LABEL.kaltrix || "Kaltrix", desc, "kaltrix");
+  }
+
   function updateSourceStatus() {
     const box = $("sourceStatus");
     if (!box) return;
     const srcName = SRC_LABEL[S.source] || S.source;
-    let lvl = "warn";
-    let desc = "waiting";
-    if (!WORKER_URL) {
-      lvl = "off"; desc = "not configured";
-    } else if (!S.pos) {
-      lvl = "warn"; desc = "waiting for location";
-    } else if (S.fetchError) {
-      lvl = !S.feed || !S.feedAt ? "off" : "warn";
-      desc = S.feed && S.feedAt ? "error · retrying" : "retrying";
-    } else if (S.fetching) {
-      lvl = S.feed ? "ok" : "warn";
-      desc = S.feed ? "refreshing…" : "connecting…";
-    } else if (S.feed && S.feedAt) {
-      const age = Math.max(0, Date.now() - S.feedAt);
-      lvl = age < 90000 ? "ok" : "warn";
-      desc = "live · " + ageShort(age);
+    let html;
+    if (S.source === "kaltrix") {
+      html = kaltrixChip();
     } else {
-      lvl = "warn"; desc = "waiting";
+      let lvl = "warn";
+      let desc = "waiting";
+      if (!WORKER_URL) {
+        lvl = "off"; desc = "not configured";
+      } else if (!S.pos) {
+        lvl = "warn"; desc = "waiting for location";
+      } else if (S.fetchError) {
+        lvl = !S.feed || !S.feedAt ? "off" : "warn";
+        desc = S.feed && S.feedAt ? "error · retrying" : "retrying";
+      } else if (S.fetching) {
+        lvl = S.feed ? "ok" : "warn";
+        desc = S.feed ? "refreshing…" : "connecting…";
+      } else if (S.feed && S.feedAt) {
+        const age = Math.max(0, Date.now() - S.feedAt);
+        lvl = age < 90000 ? "ok" : "warn";
+        desc = "live · " + ageShort(age);
+      } else {
+        lvl = "warn"; desc = "waiting";
+      }
+      html = sourceChip(lvl, srcName, desc, "alerts");
     }
-    let html = sourceChip(lvl, srcName, desc, "alerts");
     html += gmapsChip();
     html += appleChip();
     html += dsChip();
@@ -1078,6 +1527,18 @@
 
   function updateLive() {
     updateSourceStatus();
+    if (S.source === "kaltrix") {
+      const k = S.kx;
+      if (k.connected) {
+        const age = k.lastMsgAt ? Math.max(0, Date.now() - k.lastMsgAt) : 0;
+        if (age < 50000) setLive("ok", "Live · Kaltrix · updated " + ageShort(age));
+        else if (age < 300000) setLive("warn", "Live · Kaltrix · updated " + ageShort(age));
+        else setLive("off", "Kaltrix · updated " + ageShort(age));
+      } else if (k.connecting) setLive("warn", "Connecting to Kaltrix…");
+      else if (k.error) setLive("warn", "Kaltrix retrying…");
+      else setLive("warn", "Waiting…");
+      return;
+    }
     if (!WORKER_URL) { setLive("off", "Not configured"); return; }
     if (!S.pos) { setLive("warn", "Waiting for location"); return; }
     if (S.fetching && !S.feed) { setLive("warn", "Fetching…"); return; }
@@ -1101,8 +1562,10 @@
   }
 
   function policeItems() {
-    if (!S.feed) return [];
-    return S.feed.alerts.filter((a) => a.kind === "police" && notExpired(a));
+    const out = [];
+    if (S.feed) out.push(...S.feed.alerts.filter((a) => a.kind === "police" && notExpired(a)));
+    if (S.source === "kaltrix") out.push(...kaltrixItems().filter((a) => a.kind === "police"));
+    return out;
   }
 
   function defenderItems() {
@@ -1943,6 +2406,9 @@
     const list = [];
     list.push(...flightItems());
     if (S.layers.police) list.push(...policeItems());
+    if (S.source === "kaltrix") {
+      list.push(...kaltrixItems().filter((a) => a.kind === "radar" || a.kind === "laser"));
+    }
     if (S.layers.ds) {
       list.push(...driveSmarterItems());
       list.push(...defenderItems());
@@ -2049,6 +2515,7 @@
       if (a.kind === "radar" || a.kind === "laser") {
         if (a.sub && a.sub !== "LASER") extra.push(esc(bandLabel(a)));
       }
+      if (a.src === "kaltrix" && a.band && a.kind === "police") extra.push(esc(String(a.band)) + " band");
       if (a.confidence != null) extra.push("Confidence " + Math.round(Number(a.confidence) || 0) + "%");
       if (a.confirmations != null) {
         const n = Math.round(Number(a.confirmations) || 0);
@@ -2081,14 +2548,22 @@
     moveTimer = setTimeout(() => {
       if (!cameraLayer || !map) return;
       cameraLayer.clearLayers();
-      if (!S.cams || !S.cams.cams) return;
+      const exCams = S.cams && Array.isArray(S.cams.cams) ? S.cams.cams : [];
+      const kxCams = S.source === "kaltrix" && S.kx && Array.isArray(S.kx.cams) ? S.kx.cams : [];
+      if (!exCams.length && !kxCams.length) return;
       if (!S.layers.speed && !S.layers.red) return;
+      const cams = exCams.slice();
+      for (const c of kxCams) {
+        const row = c.slice();
+        row[6] = "Kaltrix";
+        cams.push(row);
+      }
 
       const bounds = map.getBounds().pad(0.15);
       const center = map.getCenter();
       const pts = [];
       const alertPts = alertMarkers.map((m) => map.latLngToContainerPoint(m.getLatLng()));
-      for (const c of S.cams.cams) {
+      for (const c of cams) {
         const flags = c[2];
         const speed = !!(flags & 1);
         const red = !!(flags & 2);
@@ -2117,7 +2592,7 @@
           "<b>" + (c[2] & 2 ? "Red-light camera" : "Speed camera") + "</b><br>" +
           (c[5] ? esc(c[5]) + "<br>" : "") +
           (c[3] ? "Limit " + c[3] + "<br>" : "") +
-          '<small>Source: ExCam (wzSabre)</small>'
+          '<small>Source: ' + esc(c[6] || "ExCam (wzSabre)") + '</small>'
         );
         cm.addTo(cameraLayer);
       }
@@ -2136,6 +2611,15 @@
     let best = null, bestD = Infinity;
     if (S.cams && S.cams.cams) {
       for (const cam of S.cams.cams) {
+        const flags = cam[2];
+        if ((flags & 1) && !S.layers.speed) continue;
+        if ((flags & 2) && !S.layers.red) continue;
+        const d = hav(c.lat, c.lng, cam[0], cam[1]);
+        if (d < bestD) { bestD = d; best = [cam[0], cam[1]]; }
+      }
+    }
+    if (S.source === "kaltrix" && S.kx && Array.isArray(S.kx.cams)) {
+      for (const cam of S.kx.cams) {
         const flags = cam[2];
         if ((flags & 1) && !S.layers.speed) continue;
         if ((flags & 2) && !S.layers.red) continue;
@@ -2192,6 +2676,11 @@
     const items = [];
     items.push(...flightItems());
     if (S.layers.police) items.push(...policeItems());
+    if (S.source === "kaltrix") {
+      items.push(...kaltrixItems().filter((a) =>
+        a.kind === "laser" || (a.kind === "radar" && pillBandAllowed(a))
+      ));
+    }
     if (S.layers.ds) {
       items.push(...driveSmarterItems().filter(pillBandAllowed));
       items.push(...defenderItems());
@@ -2283,6 +2772,16 @@
           else if (a.zoneRole === "END") bits.push("avg-speed zone end");
         }
         el.querySelector(".street").textContent = "· " + bits.join(" · ");
+      } else if (a.src === "kaltrix") {
+        el.querySelector(".pill-title").textContent = titleFor(a);
+        el.querySelector(".thumbs").innerHTML = a.confidence != null
+          ? "<strong>Confidence " + Math.round(Number(a.confidence) || 0) + "%</strong>"
+          : "<strong>Police patrol</strong>";
+        const bits = [];
+        if (a.band) bits.push(a.band + " band");
+        const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+        bits.push(n + (n === 1 ? " confirmation" : " confirmations"));
+        el.querySelector(".street").textContent = "· " + bits.join(" · ");
       } else {
         el.querySelector(".pill-title").innerHTML = esc(titleFor(a)) +
           (a.sub && a.kind === "traffic" && TYPE_LABEL[a.sub] && a.cls !== "JAM" ? "" : "");
@@ -2330,11 +2829,19 @@
       announceFlights(shown);
       announceTraffic(shown);
       announceDriveSmarter(shown);
+      announceKaltrix(shown);
     }
     lastPills = nowIn;
   }
 
   function policeSpeech(a, distMi) {
+    if (a.src === "kaltrix") {
+      const bits = [];
+      if (a.band) bits.push(String(a.band) + " band");
+      if (a.confidence != null) bits.push(Math.round(Number(a.confidence) || 0) + "% confidence");
+      return "Police reported " + distMi.toFixed(1) + " miles ahead" +
+        (bits.length ? ", " + bits.join(", ") : "") + ".";
+    }
     const road = String(a.street || "").trim() || "UNKNOWN";
     const mins = Math.max(0, Math.round((Date.now() - (Number(a.t) || Date.now())) / 60000));
     const n = Math.max(0, Math.round(Number(a.thumbs) || 0));
@@ -2420,6 +2927,7 @@
     if (!S.pos) return;
     const fresh = [];
     for (const a of shown) {
+      if (a.src !== "drivesmarter") continue;
       if (a.kind !== "radar" && a.kind !== "laser") continue;
       if (String(a.sub || "").toUpperCase() === "POP" || Number(a.typeCode) === 504) continue;
       const key = pillKey(a);
@@ -2433,6 +2941,34 @@
     fresh.sort((x, y) => x.dist - y.dist);
     if (S.sound) chime();
     if (S.voice) speakText(fresh.map((f) => driveSmarterSpeech(f.a, f.dist)).join(" "));
+  }
+
+  function kaltrixSpeech(a, distMi) {
+    const kind = a.kind === "laser" ? "Laser alert" : "Radar alert";
+    const band = a.kind === "radar" && a.sub ? bandLabel(a) : "";
+    const pct = Math.max(0, Math.round(Number(a.confidence) || 0));
+    const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+    return kind + (band ? ", " + band : "") + ", " + distMi.toFixed(1) + " miles ahead, " +
+      pct + "% confidence, " + n + (n === 1 ? " confirmation." : " confirmations.");
+  }
+
+  function announceKaltrix(shown) {
+    if (!S.pos) return;
+    const fresh = [];
+    for (const a of shown) {
+      if (a.src !== "kaltrix") continue;
+      if (a.kind !== "radar" && a.kind !== "laser") continue;
+      const key = pillKey(a);
+      if (alertedKaltrix.has(key)) continue;
+      const dist = hav(S.pos.lat, S.pos.lon, a.lat, a.lon) / 1.609344;
+      if (dist > OTHER_ALERT_MI) continue;
+      alertedKaltrix.add(key);
+      fresh.push({ a, dist });
+    }
+    if (!fresh.length) return;
+    fresh.sort((x, y) => x.dist - y.dist);
+    if (S.sound) chime();
+    if (S.voice) speakText(fresh.map((f) => kaltrixSpeech(f.a, f.dist)).join(" "));
   }
 
   // Voice output. Tesla's Chromium exposes speechSynthesis but commonly has
@@ -2662,6 +3198,14 @@
         if (!b || b.contains([c.lat, c.lon])) cams++;
       }
     }
+    if (S.source === "kaltrix" && S.kx && Array.isArray(S.kx.cams)) {
+      for (const c of S.kx.cams) {
+        const flags = c[2];
+        if ((flags & 1) && !S.layers.speed) continue;
+        if ((flags & 2) && !S.layers.red) continue;
+        if (!b || b.contains([c[0], c[1]])) cams++;
+      }
+    }
     $("countCams").textContent = cams;
   }
 
@@ -2688,6 +3232,23 @@
       document.body.classList.toggle("has-banner", on);
     };
 
+    if (S.source === "kaltrix") {
+      if (!S.pos) { setBanner(false); return; }
+      const k = S.kx;
+      if (k.error && !k.connected) {
+        setBanner(true);
+        $("coverageText").textContent = "Kaltrix connection failed: " + String(k.error) + ". Retrying.";
+        setBannerLink("Retry", "#", (e) => {
+          e.preventDefault();
+          k.retryDelay = 0;
+          if (k.reconnectTimer) { clearTimeout(k.reconnectTimer); k.reconnectTimer = null; }
+          kxOpen();
+        });
+      } else {
+        setBanner(false);
+      }
+      return;
+    }
     if (!WORKER_URL) {
       setBanner(true);
       $("coverageText").textContent = "Not configured.";
@@ -2728,6 +3289,7 @@
       return;
     }
 
+    if (S.source === "kaltrix" || src === "kaltrix") kxStop(true);
     S.source = src;
     store("src", src);
     activeRequest++;
@@ -2743,6 +3305,7 @@
     alertedPolice.clear();
     alertedTraffic.clear();
     alertedEnforcement.clear();
+    alertedKaltrix.clear();
     lastPills = new Set();
     updateSourceUI();
     rebuildAll();
@@ -2785,7 +3348,10 @@
   function setLayer(name, on) {
     S.layers[name] = on;
     store("l." + name, on ? "1" : "0");
-    if (name === "speed" || name === "red") refreshCameras();
+    if (name === "speed" || name === "red") {
+      refreshCameras();
+      if (on && S.source === "kaltrix" && S.pos) loadKaltrixCameras(S.pos);
+    }
     rebuildAlerts();
     updatePills(true);
     updateCounts();
@@ -2797,6 +3363,7 @@
     S.radiusMi = mi === 3 ? 3 : FETCH_RADIUS_MI;
     store("radius", S.radiusMi);
     if (radiusCircle) radiusCircle.setRadius(S.radiusMi * MI);
+    if (S.source === "kaltrix") kxSendSubscribe(false);
     updateSourceUI();
     updatePills(true);
   }
@@ -2893,12 +3460,20 @@
       if (document.hidden) return;
       v1MqttKick();
       v1Refresh();
+      if (S.source === "kaltrix") {
+        if (!S.kx.ws) kxEnsureStarted();
+        else kxSendSubscribe(true);
+      }
       if (!S.pos) return;
       if (Date.now() - S.lastFetchStart >= REFRESH_MS - 1000) loadFeed();
       if (WORKER_URL && !v1InFlight) loadV1();
     });
     window.addEventListener("online", () => {
       v1MqttKick();
+      if (S.source === "kaltrix") {
+        if (!S.kx.ws) kxEnsureStarted();
+        else kxSendSubscribe(true);
+      }
       if (S.pos) loadFeed();
     });
     window.addEventListener("pageshow", () => {
@@ -2948,6 +3523,10 @@
       updateSourceUI();
       v1Refresh();
       lockoutPublishPosition(false);
+      if (S.source === "kaltrix") {
+        kxSendSubscribe(false);
+        rebuildAlerts();
+      }
       if (S.pos) updatePills(false);
     }, 5000);
 
