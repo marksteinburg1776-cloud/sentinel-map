@@ -695,12 +695,6 @@ body.has-banner .source-status { bottom: 84px; }
 .v1-mute-big[data-band="ku"] { --v1: #38bdf8; --v1-rgb: 56, 189, 248; }
 .v1-mute-big.on { background: var(--v1); border-color: var(--v1); color: #0a0c10; }
 .v1-mute-big.pending { opacity: 0.75; border-style: dashed; }
-.local-code {
-  width: 100%; margin-top: 8px; padding: 11px 12px; border-radius: 12px;
-  border: 1px solid var(--line); background: rgba(148, 180, 214, 0.07); color: var(--text);
-  font: 600 17px/1.2 monospace; letter-spacing: 0.1em; text-transform: uppercase;
-}
-.local-code::placeholder { font: 14px/1.2 inherit; letter-spacing: 0; text-transform: none; }
 .local-status { margin-top: 8px; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
 .v1-route { font-size: 10px; font-weight: 700; }
 .v1-debug {

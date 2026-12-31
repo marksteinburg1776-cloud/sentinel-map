@@ -223,7 +223,7 @@
   let moveTimer = null;
   let v1Timer = null;
   let v1InFlight = false;
-  S.local = { on: localStorage.getItem(STORE + "local") === "1", code: localStorage.getItem(STORE + "local.code") || "" };
+  S.local = { on: localStorage.getItem(STORE + "local") !== "0" };
 
   const hav = (a, b, c, d) => {
     const R = 6371.0088;
@@ -1980,7 +1980,7 @@
 
   const V1_LINK_TEXT = {
     "no-broker": "Waiting for the internet link to introduce the Pi.",
-    "no-answer": "The Pi isn't answering. Check the code, and that the Pi app supports the direct link.",
+    "no-answer": "The Pi isn't answering. Check that the app is open with Tesla map and Direct Wi-Fi link on.",
     "blocked": "The Pi answered, but this Wi-Fi or browser blocks the direct route.",
     "lost": "Direct link dropped, reconnecting.",
     "error": "This browser couldn't start a direct link.",
@@ -1992,7 +1992,7 @@
     let text = "";
     if (S.local.on) {
       if (!window.V1Local || !V1Local.supported) text = "This browser doesn't support direct links. Using the internet route.";
-      else if (!v1Link) text = "Enter the " + V1Local.CODE_LENGTH + "-character code shown on the Pi.";
+      else if (!v1Link) text = "Connecting...";
       else if (v1Link.state === "up") {
         text = "Connected directly" + (v1Link.path ? " over " + v1Link.path : "") + (v1Link.rtt ? ", " + v1Link.rtt + " ms round trip." : ".");
       } else text = (V1_LINK_TEXT[v1Link.reason] || "Connecting...") + " Using the internet route.";
@@ -2005,12 +2005,10 @@
     v1Direct.at = 0;
     S.v1.direct = false;
     const lib = window.V1Local;
-    const code = lib ? lib.cleanCode(S.local.code) : "";
-    if (S.local.on && lib && lib.supported && V1_MQTT_TOPIC && code.length === lib.CODE_LENGTH) {
+    if (S.local.on && lib && lib.supported && V1_MQTT_TOPIC) {
       let wasUp = false;
       v1Link = lib.create({
         role: "car",
-        code,
         topic: V1_MQTT_TOPIC,
         publish: (topic, text) => v1MqttOnline && v1MqttPublish(topic, text, false),
         onMessage: (m) => { if (m.t === "s") v1OnMqttState(m.st, false, true); },
@@ -3486,16 +3484,9 @@
     $("tgDS").onchange = (e) => setLayer("ds", e.target.checked);
     $("tgV1").onchange = (e) => setLayer("v1", e.target.checked);
     $("tgLocal").checked = S.local.on;
-    $("localCode").value = S.local.code;
     $("tgLocal").onchange = (e) => {
       S.local.on = e.target.checked;
       store("local", S.local.on ? "1" : "0");
-      v1LinkStart();
-    };
-    $("localCode").onchange = (e) => {
-      S.local.code = window.V1Local ? V1Local.cleanCode(e.target.value) : "";
-      e.target.value = S.local.code;
-      store("local.code", S.local.code);
       v1LinkStart();
     };
     setInterval(v1LinkStatus, 1000);

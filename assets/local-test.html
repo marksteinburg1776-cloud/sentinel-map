@@ -11,8 +11,6 @@
   h1 { font-size: 26px; margin: 0 0 8px; }
   p { color: #a9b8c8; }
   button { width: 100%; margin: 10px 0; padding: 20px; border: 0; border-radius: 14px; background: #38bdf8; color: #06121c; font: 700 20px system-ui; }
-  input { width: 100%; box-sizing: border-box; padding: 16px; border-radius: 12px; border: 1px solid #33475c; background: #111b26; color: #fff; font: 700 28px monospace; letter-spacing: .15em; text-transform: uppercase; }
-  .code { font: 800 44px monospace; letter-spacing: .15em; color: #7dd3fc; text-align: center; margin: 16px 0; }
   .box { margin-top: 18px; padding: 16px; border-radius: 14px; background: #111b26; color: #e6edf5; white-space: pre-line; }
   .good { background: #0c3b2a; } .bad { background: #46211f; }
 </style>
@@ -25,8 +23,7 @@
     <button id="asHelper" type="button">1. This is a phone or laptop</button>
     <button id="asCar" type="button">2. This is the Tesla</button>
   </div>
-  <div id="helper" hidden><p>Open this same page in the Tesla and enter:</p><div class="code" id="showCode"></div></div>
-  <div id="car" hidden><p>Enter the code shown on the phone or laptop:</p><input id="code" maxlength="10" autocomplete="off" spellcheck="false" aria-label="Code"><button id="go" type="button">Test</button></div>
+  <div id="helper" hidden><p>Now open this same page in the Tesla and choose option 2.</p></div>
   <div id="out" class="box" role="status" hidden></div>
 </main>
 <script src="../js/config.js"></script>
@@ -34,7 +31,7 @@
 <script>
 (() => {
   "use strict";
-  const $ = (id) => document.getElementById(id), LEN = 8, te = new TextEncoder(), td = new TextDecoder();
+  const $ = (id) => document.getElementById(id), te = new TextEncoder(), td = new TextDecoder();
   const show = (text, cls) => { $("out").hidden = false; $("out").textContent = text; $("out").className = "box " + (cls || ""); };
   const url = ((window.SENTINEL_CONFIG || {}).v1MqttUrls || [])[0];
 
@@ -44,7 +41,7 @@
     const ws = new WebSocket(url, "mqtt");
     let buf = [];
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => ws.send(pkt(0x10, [0, 4, 77, 81, 84, 84, 4, 2, 0, 60, ...str("linktest-" + V1Local.newCode(8))]));
+    ws.onopen = () => ws.send(pkt(0x10, [0, 4, 77, 81, 84, 84, 4, 2, 0, 60, ...str("linktest-" + V1Local.newId())]));
     ws.onerror = () => show("Couldn't reach the internet server used to introduce the devices. Check that this device is online.", "bad");
     ws.onmessage = (ev) => {
       buf = buf.concat(Array.from(new Uint8Array(ev.data)));
@@ -63,11 +60,10 @@
     return (t, text) => { if (ws.readyState !== 1) return false; ws.send(pkt(0x30, [...str(t), ...te.encode(text)])); return true; };
   }
 
-  async function start(role, code) {
-    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode("linktest|" + code)));
-    const topic = "sentinel-linktest/" + Array.from(hash.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+  async function start(role) {
+    const topic = "sentinel-linktest/" + String((window.SENTINEL_CONFIG || {}).v1MqttTopic || "").split("/").pop();
     let send = () => false;
-    const link = V1Local.create({ role, code, topic, publish: (t, m) => send(t, m), onChange: () => report(role, link) });
+    const link = V1Local.create({ role, topic, publish: (t, m) => send(t, m), onChange: () => report(role, link) });
     send = broker(link.inTopic, link.onSignal, () => { link.kick(); if (role === "pi") show("Ready. Waiting for the Tesla..."); });
     return link;
   }
@@ -77,7 +73,7 @@
     if (role === "pi") { show(link.state === "up" ? "Connected directly to the other device. See the result there." : "Ready. Waiting for the Tesla...", link.state === "up" ? "good" : ""); return; }
     if (link.state === "up") return;
     if (link.reason === "blocked") show("The devices found each other, but the direct route is blocked.\n\nEither the hotspot keeps its devices apart, or this browser doesn't allow local connections. Make sure both devices are on the same Wi-Fi.", "bad");
-    else if (link.reason === "no-answer") show("No answer from the other device. Check the code and keep its page open on screen.", "bad");
+    else if (link.reason === "no-answer") show("No answer from the other device. Choose option 1 on it and keep its page open on screen.", "bad");
     else show("Connecting...");
   }
 
@@ -86,18 +82,13 @@
     show("Allow the microphone if asked. Nothing is recorded: browsers only reveal a device's local address once that permission is given.");
     try { window._mic = await navigator.mediaDevices.getUserMedia({ audio: true }); }
     catch (e) { show("Without microphone permission this device hides its local address, so the test may fail even if a real Pi would work."); }
-    const code = V1Local.newCode(LEN);
-    $("showCode").textContent = code.slice(0, 4) + " " + code.slice(4);
     $("helper").hidden = false;
-    start("pi", code);
+    start("pi");
   };
-  $("asCar").onclick = () => { $("pick").hidden = true; $("car").hidden = false; $("code").focus(); };
-  $("go").onclick = async () => {
-    const code = V1Local.cleanCode($("code").value);
-    if (code.length !== LEN) { show("The code has " + LEN + " characters.", "bad"); return; }
-    $("car").hidden = true;
+  $("asCar").onclick = async () => {
+    $("pick").hidden = true;
     show("Connecting...");
-    const link = await start("car", code);
+    const link = await start("car");
     setInterval(() => {
       if (!link.isUp()) return;
       if (link.rtt) rtts.push(link.rtt);
