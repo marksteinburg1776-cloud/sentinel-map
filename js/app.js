@@ -31,7 +31,7 @@
   const OTHER_ALERT_MI = 1.5;
   const FLIGHT_ALERT_MI = 10;
   const REFRESH_MS = 30000;
-  const ALERT_KEEP_MS = 5 * 60000;
+  const ALERT_KEEP_MS = 60 * 60000;
   const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
   const SOURCES = ["trafficjson", "wzsabre"];
