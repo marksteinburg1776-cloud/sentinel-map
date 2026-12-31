@@ -1,28 +1,13 @@
-// Experimental direct link between this page and the Pi over the car's own
-// Wi-Fi/hotspot, so V1 data doesn't have to go out to the internet and back.
-//
-// Why WebRTC: Tesla's browser won't open pages or plain connections on local
-// addresses, and an https page may not make insecure local requests anyway.
-// WebRTC data channels are allowed to reach local peers from an https page. It
-// also tries every address both sides have, including IPv6, which is what
-// still works between two devices on an iPhone hotspot.
-//
-// The MQTT broker is used only to introduce the two sides (one small message
-// each way). Those messages are encrypted with a key made from the pairing
-// code, so the public broker never sees either side's address, and a peer
-// without the code can't connect. After that, data flows directly.
-//
-// The Pi side is pi/V1LocalLink.kt; role "pi" here exists for the test page.
 window.V1Local = (function () {
   "use strict";
 
   const ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789";
   const PBKDF2_ROUNDS = 200000;
-  const GATHER_MS = 1500;      // longest wait for this device's own addresses
-  const ANSWER_MS = 6000;      // longest wait for the Pi to reply via the broker
-  const CONNECT_MS = 6000;     // longest wait for the direct connection itself
+  const GATHER_MS = 1500;
+  const ANSWER_MS = 6000;
+  const CONNECT_MS = 6000;
   const PING_MS = 1000;
-  const DEAD_MS = 2500;        // silence after which the link counts as down
+  const DEAD_MS = 2500;
   const RETRY_MS = [1000, 5000, 10000, 20000, 40000, 60000];
 
   const enc = new TextEncoder();
@@ -34,7 +19,6 @@ window.V1Local = (function () {
   function newCode(len = 12) {
     let out = "";
     while (out.length < len) {
-      // Reject the top of the byte range so every letter is equally likely.
       const b = crypto.getRandomValues(new Uint8Array(1))[0];
       if (b < 256 - (256 % ALPHABET.length)) out += ALPHABET[b % ALPHABET.length];
     }
@@ -74,8 +58,6 @@ window.V1Local = (function () {
     });
   }
 
-  // opts: role "car" | "pi", code, topic (base MQTT topic), publish(topic, text)
-  // -> bool, onMessage(obj), onChange().
   function create(opts) {
     const car = opts.role !== "pi";
     const me = car ? "car" : "pi";
@@ -145,8 +127,6 @@ window.V1Local = (function () {
         if (m.t === "ping") { raw(s, { t: "pong", at: m.at }); return; }
         if (m.t === "pong") { link.rtt = Math.max(1, Math.round(performance.now() - m.at)); return; }
         if (m.t === "s") {
-          // The channel is unordered so one lost packet can't hold up newer
-          // data; that means dropping anything older than what we already have.
           if (!(m.n > s.lastN)) return;
           s.lastN = m.n;
         }
@@ -176,8 +156,6 @@ window.V1Local = (function () {
       const s = { id: newCode(16), over: false, wasUp: false };
       session = s;
       try {
-        // No STUN/TURN servers: only direct addresses are wanted here. If none
-        // work, the normal broker route is already carrying the data.
         s.pc = new RTCPeerConnection({ iceServers: [] });
         s.pc.onconnectionstatechange = () => { if (s.pc.connectionState === "failed") end(s, "blocked"); };
         wire(s, s.pc.createDataChannel("v1", { ordered: false }));
@@ -204,13 +182,12 @@ window.V1Local = (function () {
       opts.publish(outTopic, await seal(await keyReady, me, { id: m.id, sdp: s.pc.localDescription.sdp }));
     }
 
-    // Feed every broker message that arrives on link.inTopic here.
     link.onSignal = async (text) => {
       let m;
-      try { m = await open(await keyReady, them, text); } catch (e) { return; } // wrong code, or not for us
+      try { m = await open(await keyReady, them, text); } catch (e) { return; }
       if (stopped || !m || !m.id || !m.sdp) return;
       if (!car) {
-        if (seen.has(m.id)) return; // replayed
+        if (seen.has(m.id)) return;
         seen.add(m.id);
         answer(m).catch(() => {});
         return;
@@ -224,7 +201,6 @@ window.V1Local = (function () {
     };
     link.isUp = () => !!session && link.state === "up" && Date.now() - session.lastRx <= DEAD_MS;
     link.send = (obj) => link.isUp() && raw(session, obj);
-    // Page woke up or the broker just came (back) online: don't sit out the wait.
     link.kick = () => {
       if (!car || stopped || link.isUp()) return;
       if (session) { if (!session.wasUp) return; end(session, "lost"); }

@@ -134,9 +134,6 @@
 
   let savedSrc = null;
   try { savedSrc = localStorage.getItem(STORE + "src"); } catch (e) {  }
-  // One-time migration: wzSabre is now the standard source, even for
-  // browsers that previously stored the old wzTesla default. A later manual
-  // choice in Settings still sticks because the marker is only written once.
   let srcDefaultMark = "";
   try { srcDefaultMark = localStorage.getItem(STORE + "src.default") || ""; } catch (e) {  }
   if (srcDefaultMark !== SOURCE_DEFAULT) {
@@ -540,7 +537,6 @@
     }, 1000);
   }
 
-  // ------------------------------------------------------- Kaltrix source ---
   function kxTimeMs(v, fallback) {
     if (v == null || v === "") return fallback;
     if (typeof v === "string" && !/^\d+(\.\d+)?$/.test(v.trim())) {
@@ -992,8 +988,6 @@
         S.fetchError = (e && e.message) || "network";
         if (/quota/i.test(S.fetchError)) S.errorCode = "quota";
       }
-      // Quick backoff retry for a transient backend error instead of waiting
-      // for the next 30 s refresh tick.
       if (!feedRetryTimer && !document.hidden) {
         const delay = feedRetryDelay || 6000;
         feedRetryDelay = Math.min(30000, delay * 2);
@@ -1553,12 +1547,6 @@
     return Array.from(seen.values());
   }
 
-  // ------------------------------------------------------- V1G2 live feed ---
-  // The Orange Pi publishes the Valentine One Gen 2 state as a retained MQTT
-  // message (and also tries the Worker /v1 ingest). The page subscribes over
-  // WebSocket for instant updates and keeps polling /v1/live as a fallback;
-  // whichever source is fresher feeds the detector HUD panel.
-
   function v1Current() {
     const v = S.v1;
     const now = Date.now();
@@ -1611,12 +1599,6 @@
     return s === "ka" ? "ka" : s === "k" ? "k" : s === "x" ? "x" : s === "laser" ? "laser" : "ku";
   }
 
-  // V1G2 voice: Ka band only, never K band. Format:
-  //   "Ka band 34.712, ahead[, 2 bogeys]."
-  // The bogey count is omitted when there is only one bogey. A key is kept
-  // active while the threat is present so streaming MQTT frames do not repeat
-  // the announcement; the short spoken cooldown also guards against a single
-  // dropped frame re-triggering the same signal.
   const V1_KA_VOICE_DIR = { front: "ahead", rear: "behind", side: "to side" };
   const V1_KA_VOICE_REPEAT_MS = 15000;
 
@@ -1637,9 +1619,6 @@
     const ka = threats.filter((t) => String(t.b || "").toLowerCase() === "ka" && Number(t.f) > 0);
     const keys = new Set(ka.map(v1KaThreatKey));
     if (!st.connected || st.demo || retained) {
-      // Never speak a retained snapshot delivered on subscribe/reconnect;
-      // remember its Ka signals so the next live frame does not suddenly
-      // announce an old alert, while a genuinely new Ka signal still will.
       v1KaActive = keys;
       return;
     }
@@ -1784,8 +1763,6 @@
     updateV1Panel();
   }
 
-  // Only what the panel actually shows. The Pi stamps every message with the
-  // time, so comparing whole messages rebuilt the panel on every heartbeat.
   function v1ViewKey(st) {
     const threats = Array.isArray(st.threats) ? st.threats : [];
     return JSON.stringify([
@@ -1805,13 +1782,8 @@
     v1Changed();
   }
 
-  // ------------------------------------------------- V1G2 MQTT subscriber ---
-  // Minimal MQTT 3.1.1 client over a WebSocket: CONNECT, SUBSCRIBE (QoS 0),
-  // parse PUBLISH, and a PINGREQ every 2.5s. Reconnects across the fallback
-  // brokers listed in config.js.
-
   let v1MqttWs = null;
-  let v1MqttOnline = false; // broker accepted us (CONNACK), so packets may be sent
+  let v1MqttOnline = false;
   let v1MqttUrlIndex = 0;
   let v1MqttTries = 0;
   let v1MqttRetryTimer = null;
@@ -1820,11 +1792,6 @@
   let v1MqttLastData = 0;
   let v1MqttKill = null;
   let v1MqttProbeTimer = null;
-  // Once the primary broker (or any broker that actually delivers V1 data)
-  // accepts us, stay on it: the Pi publishes the V1 feed only to
-  // broker.emqx.io, so rotating to a fallback broker after a dropped socket
-  // would "reconnect" into an empty topic and freeze the HUD. Fallbacks are
-  // probed briefly and then dropped if they stay silent.
   let v1MqttSticky = false;
 
   function v1MqttPacket(type, body) {
@@ -1882,11 +1849,6 @@
     ws.send(v1MqttPacket(0x82, sb));
   }
 
-  // A mute crosses the broker twice (command out, new state back) plus the V1's
-  // own reaction time, so the button shows "MUTING" straight away and settles
-  // when the V1 reports the change. The command is a toggle, so while one is
-  // pending further taps are ignored: a second tap would undo the first. For
-  // the same reason it is never re-sent automatically.
   let v1MutePending = null;
   const V1_MUTE_CONFIRM_MS = 2000;
 
@@ -1896,9 +1858,6 @@
     if (!cur || !cur.st) return false;
     const want = !cur.st.muted;
     const at = Date.now();
-    // "want" lets the Pi set the state outright instead of toggling; a Pi
-    // that doesn't know the field just ignores it.
-    // One route only: both would reach the Pi as two toggles.
     const command = { cmd: "mute", action: "toggle", want: want ? "on" : "off", at };
     const ok = (v1Link && v1Link.send({ t: "cmd", ...command })) ||
       v1MqttPublish(V1_CMD_TOPIC, JSON.stringify(command), false);
@@ -1930,8 +1889,6 @@
     updateV1MuteButton();
   }
 
-  // Link timings, shown on screen with ?v1debug=1. "broker" is the round trip
-  // to the MQTT broker, so one direction is about half of it.
   const V1_DEBUG = URL_PARAMS.get("v1debug") === "1";
   const v1Stats = { pingAt: 0, brokerMs: null, muteMs: undefined, frameGapMs: null, frameAt: 0 };
 
@@ -1966,20 +1923,12 @@
     }, delay);
   }
 
-  // A WebSocket can stay "open" while the car browser sleeps or Wi-Fi roams,
-  // so no error or close event ever fires. The Pi publishes at least every
-  // couple of seconds and answers PINGREQ, so if nothing has arrived for a
-  // while the link is dead even though readyState still says OPEN. Treat that
-  // as a broken link so the HUD says RECONNECTING instead of PI OFFLINE.
   function v1MqttLinkDead() {
     const ws = v1MqttWs;
     if (!ws || ws.readyState !== 1) return true;
     return v1MqttLastRx > 0 && Date.now() - v1MqttLastRx > 8000;
   }
 
-  // Called when the page wakes up or regains focus: if the WebSocket died
-  // silently (common in car browsers after sleep or a network change) tear it
-  // down and reconnect immediately instead of waiting for the next retry.
   function v1MqttKick() {
     if (!V1_MQTT_TOPIC || !V1_MQTT_URLS.length) return;
     const ws = v1MqttWs;
@@ -2000,29 +1949,16 @@
       v1Direct.at = now;
       v1Direct.sentAt = Number(st.sentAt) || 0;
     } else if (now - v1Direct.at < V1_DIRECT_FRESH_MS && !(Number(st.sentAt) > v1Direct.sentAt)) {
-      // The same update already arrived over the direct link; this is the
-      // slower copy. If the direct link stalls, broker copies become the newer
-      // ones and are used straight away, so there's no gap while it's noticed.
       return;
     }
     S.v1.direct = !!direct;
     let at = retained ? now - (V1_STALE_MS - V1_RETAINED_GRACE_MS) : now;
-    // Only trust the Pi's clock for the retained snapshot delivered on
-    // subscribe (approximate age); live publishes are timed on arrival so
-    // a Pi whose clock drifted after a reboot still shows as online.
     if (retained) {
       const sent = Number(st.sentAt) || 0;
-      // A plausible epoch is authoritative even when it is hours old. The
-      // broker keeps the last snapshot forever, so a Pi that dropped off the
-      // network would otherwise look like a live "waiting for V1G2" frame and
-      // the HUD could never say PI OFFLINE. Fall back to the grace window only
-      // when the clock was never set (a Pi without an RTC can report 2023).
       if (sent > 1700000000000 && sent < now + 60000) at = Math.min(now, sent);
     }
     S.v1.mqtt = st;
     S.v1.mqttAt = at;
-    // Draw first; voice and lockout learning (which writes to localStorage)
-    // must not hold up the alert.
     if (!retained) v1SettleMute(st);
     v1Refresh();
     if (!retained) {
@@ -2038,9 +1974,6 @@
     }
   }
 
-  // ------------------------------------------- direct link to the Pi ---
-  // Experimental and off by default. Runs alongside the broker connection,
-  // which stays subscribed the whole time as the fallback. See js/v1local.js.
   const V1_DIRECT_FRESH_MS = 2500;
   const v1Direct = { at: 0, sentAt: 0 };
   let v1Link = null;
@@ -2098,14 +2031,6 @@
     v1LinkStatus();
     v1Refresh();
   }
-
-  // ------------------------------------------- K-band auto lockouts (web) ---
-  // A K-band false is learned when three distinct visits to the same area
-  // (within LOCKOUT_RADIUS_M of the cluster centre) each see a K-band alert
-  // within +/- LOCKOUT_FREQ_MHZ of the original frequency. Leaving the area
-  // re-arms the visit counter. Locked areas are published to the Orange Pi
-  // over MQTT (retained), and the current position is published live so the
-  // Pi can mute only the matching signal locally.
 
   let lockoutUnits = null;
   let lockoutLastPosPub = 0;
@@ -2253,7 +2178,6 @@
       lon: Number(S.pos.lon.toFixed(6)),
       at: now,
     };
-    // While the direct link is up the car's position stays off the broker.
     if (!(v1Link && v1Link.send({ t: "pos", ...fix })) &&
         !v1MqttPublish(V1_POS_TOPIC, JSON.stringify(fix), false)) return false;
     lockoutLastPosPub = now;
@@ -2337,10 +2261,6 @@
           v1MqttSticky = primary;
           v1MqttTries = 0;
           if (!primary) {
-            // A fallback broker has no V1 feed unless the Pi bridges to it.
-            // Give it a short chance to deliver retained data, then move on
-            // so a transient primary outage cannot pin the HUD to an empty
-            // topic forever.
             const probeStart = Date.now();
             if (v1MqttProbeTimer) clearTimeout(v1MqttProbeTimer);
             v1MqttProbeTimer = setTimeout(() => {
@@ -2354,14 +2274,11 @@
             if (v1Link) v1MqttSubscribe(v1Link.inTopic);
           } catch (e) { teardown(); return; }
           if (v1Link) v1Link.kick();
-          // Push the retained lockout registry and live position once online.
           lockoutPublishLockouts();
           lockoutPublishPosition(true);
           if (v1MqttPingTimer) clearInterval(v1MqttPingTimer);
           v1MqttPingTimer = setInterval(() => {
             if (v1MqttWs !== ws || ws.readyState !== 1) { teardown(); return; }
-            // A dead half-open socket never delivers PINGRESP; if nothing has
-            // arrived for a while, drop it and reconnect.
             if (v1MqttLinkDead()) { teardown(); return; }
             try {
               ws.send(new Uint8Array([0xc0, 0x00]));
@@ -2416,8 +2333,6 @@
       S.v1.data = data;
       S.v1.at = Date.now();
       S.v1.error = null;
-      // Older Worker deploys (without /v1/ingest) answer {"ok":true} with no
-      // live field; MQTT stays primary, so poll those only slowly.
       const unsupported = !("live" in data) && !("stale" in data);
       S.v1.httpUnsupported = unsupported;
       v1Refresh();
@@ -2451,8 +2366,6 @@
     v1LinkStart();
   }
 
-  // Alert pill band filter: X band is hidden completely; K band only shows
-  // once at least two sources have confirmed the alert (Ka/laser pass through).
   function pillBandAllowed(a) {
     if (!a || a.kind !== "radar") return true;
     const sub = String(a.sub || "").toUpperCase();
@@ -2728,8 +2641,6 @@
       const center = map.getCenter();
       const pts = [];
       const alertPts = alertMarkers.map((m) => map.latLngToContainerPoint(m.getLatLng()));
-      // Runs over every US camera on each map move, and alerts wait behind it:
-      // plain number checks first, no Leaflet objects per camera.
       for (const c of cams) {
         if (c[0] < south || c[0] > north || c[1] < west || c[1] > east) continue;
         const flags = c[2];
@@ -2859,8 +2770,6 @@
         : a.kind === "police"
           ? POLICE_ALERT_MI
           : OTHER_ALERT_MI;
-      // Small hysteresis band so GPS jitter at the radius edge does not make
-      // an already visible pill drop out and immediately re-enter.
       const slackMi = lastPills.has(pillKey(a)) ? 0.12 : 0;
       return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= (limitMi + slackMi) * 1.609344;
     };
@@ -2966,9 +2875,6 @@
       el.classList.toggle("pill-stale", !isFixedCam && Date.now() - (a.fa || a.t) > 45 * 60000);
     }
 
-    // Keep DOM order matching nearest-first order, but only move nodes that
-    // are actually out of place. Re-appending every pill on each GPS tick
-    // restarts the entrance animation and makes the tray flash.
     let cursor = tray.firstElementChild;
     for (const el of desired) {
       if (el === cursor) {
@@ -3142,11 +3048,6 @@
     }
   }
 
-  // Voice output. Tesla's Chromium exposes speechSynthesis but commonly has
-  // no installed TTS voices, so speak() silently does nothing. Play the
-  // announcement as an MP3 from Google Translate TTS through an
-  // HTMLAudioElement (unlocked by the access-code gesture), then fall back
-  // to speechSynthesis when audio playback or the network is unavailable.
   const TTS_HOSTS = [
     "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=",
     "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=en&q=",
@@ -3280,10 +3181,6 @@
     ttsPlayNext();
   }
 
-  // Live Ka from the detector: say it now, dropping whatever map
-  // announcement is playing or queued rather than waiting behind it. Never
-  // cuts off another Ka callout: a tracked signal's frequency wanders, and
-  // each new reading would otherwise interrupt the one being spoken.
   let ttsUrgentText = "";
   let ttsNowUrgent = false;
 
@@ -3291,7 +3188,7 @@
     if (!S.voice) return;
     const speaking = ttsBusy || ("speechSynthesis" in window && speechSynthesis.speaking);
     if (speaking && ttsNowUrgent) {
-      ttsQueue = []; // Only the newest reading is worth saying next.
+      ttsQueue = [];
     } else {
       ttsStop();
     }
@@ -3314,15 +3211,10 @@
     try { if ("speechSynthesis" in window) speechSynthesis.cancel(); } catch (e) {  }
   }
 
-  // Called from the first user gesture (code entry / touch) so the car
-  // browser allows audio playback for later alert announcements.
   function primeVoice() {
     if (ttsPrimed || ttsPriming) return;
     ttsPriming = true;
     try {
-      // Unlock the same <audio> element that ttsPlayText will later reuse;
-      // some car browsers only permit playback on an element that has
-      // already been started inside a user gesture.
       const a = ttsEnsureAudio();
       a.muted = true;
       const ok = () => {
@@ -3574,10 +3466,8 @@
       if (!btn) return;
       e.preventDefault();
       e.stopPropagation();
-      // Touch and mouse already acted on pointerdown; detail 0 is a keyboard press.
       if (e.detail === 0 || !window.PointerEvent) v1SendMute();
     });
-    // Act the moment the finger lands instead of when it lifts.
     $("v1MuteBig").addEventListener("pointerdown", (e) => {
       if (e.isPrimary && e.button === 0) v1SendMute();
     });

@@ -16,12 +16,6 @@ const MAX_AGE_MS = {
   traffic: 48 * 3600 * 1000,
 };
 
-// Temporary Cloudflare accounts cap each Worker invocation at 10 subrequests
-// (raw cloudflare:sockets connections and fetch() calls both count). Each
-// top-level fetch gets its own budget object threaded through the call chain
-// (module globals are shared across concurrent requests in an isolate) and
-// keeps a small reserve so a flaky upstream plus retries fails gracefully
-// instead of killing the whole invocation with "Too many subrequests".
 const SUBREQUEST_BUDGET = 9;
 function makeBudget(limit) {
   return { limit: limit || SUBREQUEST_BUDGET, used: 0 };
@@ -47,7 +41,6 @@ const DEVICES = [
   ["Nothing", "A065", "15-SDK35", 1080, 2412],
 ];
 
-// Traffic2.json wzTesla identity: Apple iPhone devices, iOS versions and screens.
 const TESLA_DEVICES = [
   ["Apple", "iPhone15,2", "18.6.2", 1179, 2556],
   ["Apple", "iPhone15,3", "18.6.2", 1290, 2796],
@@ -122,8 +115,6 @@ class QuotaExceeded extends WazeError {}
 class SessionExpired extends Error {}
 class AccountRejected extends Error {}
 
-// ------------------------------------------------------------ V1G2 live -----
-
 const V1_DIRS = new Set(["front", "side", "rear"]);
 
 function clampInt(value, lo, hi) {
@@ -182,7 +173,6 @@ async function v1Store(state) {
       })
     );
   } catch (e) {
-    // Cache API is best-effort; memory still serves this isolate.
   }
 }
 
@@ -197,7 +187,6 @@ async function v1Load() {
       }
     }
   } catch (e) {
-    // Fall back to isolate memory.
   }
   return v1Memory;
 }
@@ -234,9 +223,6 @@ async function handleV1(request, env) {
   return json({ ok: false, error: "not_found" }, 404);
 }
 
-// Live V1G2 state pushed by the Orange Pi Android app. Ingest and live-read
-// are separate top-level requests, so each gets its own fresh subrequest
-// budget (the temporary account caps each invocation at 10).
 const V1_CACHE_KEY = "https://sentinel-map.internal/v1/live";
 const V1_BANDS = new Set(["X", "K", "KA", "KU", "LASER"]);
 let v1Memory = null;
@@ -287,10 +273,6 @@ function decodeChunkedBody(buf) {
   return concat(...parts);
 }
 
-// Raw TLS HTTP/1.1 request via cloudflare:sockets. Plain fetch() from a Worker
-// sends Cf-Worker / Cloudflare egress headers that several upstream WAFs
-// (Waze, Apple Maps, Google) reject with 403, and each fetch counts against the
-// 10-subrequest invocation limit. Working over a socket avoids both.
 async function rawSocketRequest(method, host, path, headers, body, timeoutMs, budget) {
   const connect = await getSocketConnect();
   if (!connect) return null;
@@ -388,9 +370,6 @@ async function rawSocketGet(host, path, headers, timeoutMs, budget) {
   return rawSocketRequest("GET", host, path, headers, null, timeoutMs, budget);
 }
 
-// Retry fast socket failures (empty/reset/malformed responses) once. Timeouts
-// are not retried here because the caller already has a fetch fallback and the
-// frontend aborts each request after 45 s.
 async function rawSocketRetry(method, host, path, headers, body, timeoutMs, attempts, budget) {
   const tries = Math.max(1, attempts || 2);
   let lastErr = null;
@@ -1039,12 +1018,6 @@ async function forgetCreds(env) {
 const HISTORY_MS = 90000;
 const sessions = new Map();
 
-// Requests handled concurrently by the same isolate must not open a second
-// Waze session for the same account: a second login invalidates the first
-// session and both requests bounce through relogin until the subrequest
-// budget is gone. Wait for the pooled session instead of racing it.
-// wzTesla (trafficjson) and wzSabre use separate sessions because Traffic2.json
-// gives wzTesla its own iPhone identity, regional host and stateful alert merge.
 async function acquireClient(profile = "wzsabre") {
   const key = profile === "trafficjson" ? "trafficjson" : "wzsabre";
   for (let waited = 0; waited <= 4000; waited += 100) {
@@ -1143,8 +1116,6 @@ function haversineMi(lat1, lon1, lat2, lon2) {
 
 function boxesAround(lat, lon, src) {
   if (src === "trafficjson") {
-    // Traffic2.json Build session header and commands: MapDisplayed with a
-    // 0.05 degree box around the visitor (the wzTesla recipe).
     return [[lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05]];
   }
   const halfLat = RADIUS_MI / 69.0;
@@ -1160,8 +1131,6 @@ function boxesAround(lat, lon, src) {
 }
 
 async function fetchWaze(lat, lon, src, env) {
-  // Waze account creds also use the Cache API (match/put/delete count as
-  // subrequests on the temp account), so leave room for up to 3 cache ops.
   const budget = makeBudget(7);
   const lease = await acquireClient(src);
   const client = lease.client;
@@ -1515,8 +1484,6 @@ function analyzeGoogleTile(img, tile, z, out) {
 
 async function fetchGoogleTile(tile, budget) {
   const url = googleTrafficTileUrl(tile.x, tile.y, tile.z);
-  // Cache API calls count toward the 10-subrequest invocation limit on free
-  // Workers, so tiles are fetched directly over sockets.
   const path = url.slice("https://www.google.com".length);
   let raw = null;
   try {
@@ -2248,7 +2215,6 @@ async function dsRenewOnce(cfg, budget) {
           return true;
         }
       } catch (e) {
-        // Refresh failed; fall back to a fresh login when account credentials exist.
       }
     }
     if (cfg.email && cfg.password) {
@@ -2350,8 +2316,6 @@ async function dsGetMany(urls, cfg, budget) {
       const retryIdx = results.map((r, i) => (transient(r) ? i : -1)).filter((i) => i >= 0);
       const retried = await Promise.all(retryIdx.map((i) => dsSafeGet(urls[i], token, budget)));
       retryIdx.forEach((i, k) => { results[i] = retried[k]; });
-      // One short retry for requests that still fail right after token renewal
-      // (upstream occasionally answers a transient 403 or 5xx).
       const againIdx = results.map((r, i) => (r.res.status === 403 || r.res.status === 429 || r.res.status >= 500 ? i : -1)).filter((i) => i >= 0);
       if (againIdx.length) {
         await sleep(280);
