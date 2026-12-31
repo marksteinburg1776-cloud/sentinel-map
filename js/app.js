@@ -2007,6 +2007,8 @@
       else if (!v1Link) text = "Connecting...";
       else if (v1Link.state === "up") {
         text = "Connected directly" + (v1Link.path ? " over " + v1Link.path : "") + (v1Link.rtt ? ", " + v1Link.rtt + " ms round trip." : ".");
+      } else if (v1Link.reason === "no-answer" && S.v1.mqtt && !("note" in S.v1.mqtt)) {
+        text = "Your alerts come from an older app that doesn't support the direct link. Run the setup script on the Pi again.";
       } else text = (V1_LINK_TEXT[v1Link.reason] || "Connecting...") + " Using the internet route.";
     }
     if (el.textContent !== text) el.textContent = text;

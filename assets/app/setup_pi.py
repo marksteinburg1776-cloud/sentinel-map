@@ -4,6 +4,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -60,20 +61,14 @@ svc bluetooth enable >/dev/null 2>&1
 svc power stayon true >/dev/null 2>&1
 say "Permissions, background running and self-updates allowed"
 
-FOUND=""
-for Q in $(pm list packages -e -3 2>/dev/null | cut -d: -f2); do
-  [ "$Q" = $P ] && continue
-  F=$(pm path "$Q" 2>/dev/null | head -n 1 | cut -d: -f2)
-  if [ -n "$F" ] && unzip -p "$F" 2>/dev/null | grep -qaiE 'broker\.emqx\.io|sentinelmap/v1|92a0aff4-9e05-11e2'; then FOUND="$FOUND $Q"; fi
-done
-for Q in $FOUND; do
-  if [ "$OTHERS" = y ]; then
+if [ "$OTHERS" != - ]; then
+  for Q in $(echo "$OTHERS" | tr , ' '); do
     am force-stop "$Q" >/dev/null 2>&1
-    pm disable-user --user 0 "$Q" >/dev/null 2>&1 && say "Turned off the other V1 app $Q (undo: pm enable $Q)"
-  else
-    say "WARNING: $Q also uses the V1 or the Tesla map. Turn it off or the two will clash."
-  fi
-done
+    pm disable-user --user 0 "$Q" >/dev/null 2>&1
+    if pm list packages -d | grep -qx "package:$Q"; then say "Turned off $Q (undo: pm enable $Q)"; else say "PROBLEM: could not turn off $Q. Uninstall it on the Pi"; fi
+  done
+fi
+pm enable $P >/dev/null 2>&1
 
 if [ "$WIFI" != - ]; then
   SSID=$(echo "$WIFI" | base64 -d | head -n 1); PASS=$(echo "$WIFI" | base64 -d | tail -n +2 | head -n 1)
@@ -92,7 +87,17 @@ done
 sleep 4
 input keyevent 3 >/dev/null 2>&1
 OK=y
-if dumpsys activity services $P 2>/dev/null | grep -q 'isForeground=true'; then say "Running in the background"; else say "PROBLEM: the app did not stay running"; OK=n; fi
+report() { dumpsys activity service $P/.background.V1Service 2>/dev/null; }
+if ! dumpsys activity services $P 2>/dev/null | grep -q 'isForeground=true'; then say "PROBLEM: the app did not stay running"; OK=n; else say "Running in the background"; fi
+say "Waiting up to 60 seconds for the V1 and the map..."
+I=0
+while [ $I -lt 30 ]; do
+  R=$(report)
+  case "$R" in *"V1 link: CONNECTED"*online=true*) break ;; esac
+  sleep 2; I=$((I + 1))
+done
+case "$R" in *online=true*) say "Connected to the Tesla map" ;; *) say "PROBLEM: the app cannot reach the Tesla map"; OK=n ;; esac
+case "$R" in *"V1 link: CONNECTED"*) say "CONNECTED TO THE V1" ;; *) say "NOT CONNECTED TO THE V1 YET. Is it on? Close any V1 app on your phones"; echo "$R" | sed -n '/V1 link/,$p' | head -20 ;; esac
 if [ "$(settings get global bluetooth_on)" = 1 ]; then say "Bluetooth is on"; else say "PROBLEM: Bluetooth is off. Turn it on in the Pi's settings"; OK=n; fi
 if ping -c 1 -W 3 broker.emqx.io >/dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1; then say "Internet works"; else say "NOTE: could not confirm internet from the Pi"; fi
 [ $OK = y ] && say "ALL DONE" && exit 0
@@ -100,11 +105,28 @@ exit 7
 '''
 
 
+LIST = """
+BT=$(dumpsys bluetooth_manager 2>/dev/null)
+for Q in $(pm list packages -e 2>/dev/null | cut -d: -f2); do
+  case "$Q" in com.pip.v1radar|android|com.android.*|com.google.*|com.rockchip.*) continue ;; esac
+  W=""
+  echo "$BT" | grep -qF "$Q" && W="using Bluetooth right now"
+  if [ -z "$W" ]; then
+    F=$(pm path "$Q" 2>/dev/null | head -n 1 | cut -d: -f2)
+    case "$F" in /data/*) unzip -p "$F" 2>/dev/null | grep -qaiE 'emqx|sentinelmap|92a0aff4-9e05-11e2|valentine' && W="made for the V1 or the map" ;; esac
+  fi
+  if [ -z "$W" ]; then
+    echo "$Q" | grep -qiE 'v1|valentine|tesla|sentinel|radar' && W="name looks related"
+  fi
+  [ -n "$W" ] && echo "CAND $Q $W"
+done
+echo "LISTED"
+"""
+
 CHECK = """
 echo; dumpsys activity service com.pip.v1radar/.background.V1Service 2>/dev/null | sed -n '/V1 Radar version/,$p'
 pidof com.pip.v1radar >/dev/null || echo "The app is NOT running"
 cmd wifi status | grep -E 'is connected|not connected|is enabled|is disabled' | cut -c1-90
-echo "Other V1 apps are listed when you run the setup."
 """
 
 
@@ -156,6 +178,29 @@ def get_apk(path):
     return data
 
 
+def choose_others(connect):
+    print("Looking for other V1 apps on the Pi...")
+    out = subprocess.run(connect + [LIST.strip().replace("\r\n", "\n")], input=b"", stdout=subprocess.PIPE).stdout.decode(errors="replace")
+    if "LISTED" not in out:
+        sys.exit("Could not talk to the Pi.")
+    found = [line.split(" ", 2)[1:] for line in out.replace("\r", "").splitlines() if re.match(r"CAND [A-Za-z0-9_.]+ ", line)]
+    if not found:
+        print("None found.")
+        return "-"
+    print("These could be holding the V1 or sending to the map:")
+    for n, (name, why) in enumerate(found, 1):
+        print(f"  {n}. {name}  ({why})")
+    while True:
+        answer = ask("Which should be turned off? Numbers like 1,2 or 'all', or Enter for none. You can turn them back on later: ").lower()
+        if not answer:
+            return "-"
+        if answer == "all":
+            return ",".join(name for name, _ in found)
+        picks = answer.replace(",", " ").split()
+        if all(x.isdigit() and 1 <= int(x) <= len(found) for x in picks):
+            return ",".join(found[int(x) - 1][0] for x in picks)
+
+
 def find_adb():
     sdk = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk", "platform-tools", "adb.exe")
     return shutil.which("adb") or (sdk if os.path.exists(sdk) else None)
@@ -203,7 +248,7 @@ def main():
         sys.exit(subprocess.run(connect + [CHECK.strip().replace("\r\n", "\n")], input=b"").returncode)
 
     apk = get_apk(a.apk)
-    others = yes_no("If another app on the Pi uses the V1 or sends to the map, turn it off? You can turn it back on later")
+    others = choose_others(connect)
     fresh = yes_no("If V1 Radar is already there but was built on another computer, remove it first? This erases its saved lockouts and settings")
     ssid = ask("Hotspot name the Pi should join by itself (Enter to skip): ")
     wifi = "-"

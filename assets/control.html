@@ -60,6 +60,11 @@
     </div>
   </section>
 
+  <section class="card" id="oldApp" hidden>
+    <h2 class="bad">The older V1 app is still running</h2>
+    <div class="sub">Your alerts are coming from it, and it doesn't support the direct link or these controls. Turn it off on the Pi by running the setup script again.</div>
+  </section>
+
   <section class="card">
     <h2>Now</h2>
     <div id="aMain" class="alert">-</div>
@@ -222,9 +227,11 @@
     if (live) setText($("sPi"), "Online", "ok");
     else setText($("sPi"), st && stAt ? "Offline, last seen " + ago(Math.max(1, Math.round((now - stAt) / 1000))) + " ago" : online ? "Offline" : "Connecting...", st || online ? "bad" : "warn");
     const [note, count] = String((fresh ? info.note : st && st.note) || "").split(":");
-    const connected = live && st.connected;
+    const connected = live && st.connected, old = live && !direct && !("note" in st);
+    if (old) setText($("sPi"), "An older app is sending these alerts", "bad");
+    $("oldApp").hidden = !old;
     setText($("sV1"), !live ? "-" : connected ? "Connected" + (fresh && info.name ? " to " + info.name : "") :
-      NOTES[st.note && st.note.split(":")[0]] || (count ? "Searching, " + count + " other devices nearby" : "Searching"), !live ? "" : connected ? "ok" : "warn");
+      old ? "Not connected" : NOTES[st.note && st.note.split(":")[0]] || (count ? "Searching, " + count + " other devices nearby" : "Searching"), !live ? "" : connected ? "ok" : "warn");
     const reasons = { "no-answer": "The Pi isn't answering", blocked: "Blocked, not the same Wi-Fi?", lost: "Reconnecting", error: "Not supported here" };
     setText($("sDirect"), direct ? "Connected" + (link.rtt ? ", " + link.rtt + " ms" : "") : !V1Local.supported ? "Not supported in this browser" : reasons[link.reason] || "Connecting...", direct ? "ok" : "warn");
     $("controls").disabled = !fresh;
