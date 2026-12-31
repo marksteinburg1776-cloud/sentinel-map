@@ -26,6 +26,7 @@
   const LOCKOUT_POS_PUBLISH_MS = 2500;
   const MI = 1609.344;
   const FETCH_RADIUS_MI = 5;
+  const RADIUS_OPTIONS = [3, 5, 10];
   const POLICE_ALERT_MI = 3;
   const OTHER_ALERT_MI = 1.5;
   const FLIGHT_ALERT_MI = 10;
@@ -177,7 +178,7 @@
     pos: null,
     follow: true,
     source: SOURCES.includes(savedSrc) ? savedSrc : SOURCE_DEFAULT,
-    radiusMi: savedRadius === 3 ? 3 : FETCH_RADIUS_MI,
+    radiusMi: RADIUS_OPTIONS.includes(savedRadius) ? savedRadius : FETCH_RADIUS_MI,
     night: localStorage.getItem(STORE + "night") !== "day",
     layers: {
       police: localStorage.getItem(STORE + "l.police") !== "0",
@@ -685,7 +686,7 @@
     } else {
       return;
     }
-    const radius = Math.round(Math.max(S.radiusMi * MI * 2, 16093));
+    const radius = Math.round(10 * MI);
     const cur = k.center;
     const moved = cur ? hav(cur.latitude, cur.longitude, lat, lon) : Infinity;
     if (!force && k.radiusMeters === radius && moved < 0.3) return;
@@ -950,7 +951,7 @@
       const res = await fetch(WORKER_URL, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ lat: center.lat, lon: center.lon, src }),
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src, radiusMi: loadRadiusMi() }),
         cache: "no-store",
         signal: ctrl.signal,
       });
@@ -1176,7 +1177,7 @@
       const res = await fetch(WORKER_URL, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ lat: center.lat, lon: center.lon, src: "drivesmarter" }),
+        body: JSON.stringify({ lat: center.lat, lon: center.lon, src: "drivesmarter", radiusMi: loadRadiusMi() }),
         cache: "no-store",
         signal: ctrl.signal,
       });
@@ -2527,7 +2528,7 @@
     const cands = alertItems().filter((a) => {
       if (!bounds.contains([a.lat, a.lon])) return false;
       if (!S.pos || a.kind === "flight") return true;
-      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= FETCH_RADIUS_MI * 1.609344;
+      return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= loadRadiusMi() * 1.609344;
     });
     cands.sort((a, b) => {
       const pa = prio(a), pb = prio(b);
@@ -3435,13 +3436,20 @@
     updateSourceStatus();
   }
 
+  function loadRadiusMi() {
+    return Math.max(S.radiusMi, FETCH_RADIUS_MI);
+  }
+
   function setRadius(mi) {
-    S.radiusMi = mi === 3 ? 3 : FETCH_RADIUS_MI;
+    const before = loadRadiusMi();
+    S.radiusMi = RADIUS_OPTIONS.includes(mi) ? mi : FETCH_RADIUS_MI;
     store("radius", S.radiusMi);
     if (radiusCircle) radiusCircle.setRadius(S.radiusMi * MI);
     kxSendSubscribe(false);
     updateSourceUI();
+    rebuildAlerts();
     updatePills(true);
+    if (loadRadiusMi() > before) schedulePositionFetch(true);
   }
 
   function bindUI() {

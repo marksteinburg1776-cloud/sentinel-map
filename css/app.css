@@ -470,6 +470,7 @@ body.has-banner .source-status { bottom: 84px; }
 #sourceSeg button { padding: 11px 8px; }
 #sourceSeg button b { font-size: 12.5px; white-space: nowrap; }
 .seg.small { grid-template-columns: repeat(2, 1fr); }
+#radiusSeg { grid-template-columns: repeat(3, 1fr); }
 .seg button {
   padding: 12px 12px;
   text-align: left;

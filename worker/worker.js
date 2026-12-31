@@ -2,6 +2,7 @@ const APP_VERSION = "5.17.1.0";
 const PROTOCOL_VERSION = 234;
 const HOST = "rt-xlb-am.waze.com";
 const RADIUS_MI = 5;
+const MAX_RADIUS_MI = 10;
 const MAX_ALERTS = 150;
 const GMAPS_MAX_SEGMENTS = 900;
 const GMAPS_ZOOM = 12;
@@ -1114,14 +1115,15 @@ function haversineMi(lat1, lon1, lat2, lon2) {
   return 2 * EARTH_RADIUS_MI * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
-function boxesAround(lat, lon, src) {
+function boxesAround(lat, lon, src, radiusMi = RADIUS_MI) {
   if (src === "trafficjson") {
-    return [[lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05]];
+    const half = 0.01 * radiusMi;
+    return [[lon - half, lat - half, lon + half, lat + half]];
   }
-  const halfLat = RADIUS_MI / 69.0;
+  const halfLat = radiusMi / 69.0;
   const halfLon = halfLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   let box = [lon - halfLon, lat - halfLat, lon + halfLon, lat + halfLat];
-  const count = src === "wzsabre" ? 3 : 1;
+  const count = src === "wzsabre" ? (radiusMi > RADIUS_MI ? 4 : 3) : 1;
   const boxes = [box];
   for (let i = 1; i < count; i++) {
     box = shrinkBox(box, 0.5);
@@ -1130,8 +1132,8 @@ function boxesAround(lat, lon, src) {
   return boxes;
 }
 
-async function fetchWaze(lat, lon, src, env) {
-  const budget = makeBudget(7);
+async function fetchWaze(lat, lon, src, env, radiusMi = RADIUS_MI) {
+  const budget = makeBudget(radiusMi > RADIUS_MI ? 8 : 7);
   const lease = await acquireClient(src);
   const client = lease.client;
   let ok = false;
@@ -1150,7 +1152,7 @@ async function fetchWaze(lat, lon, src, env) {
       await startSession(client, lat, lon, env, budget);
     }
 
-    const boxes = boxesAround(lat, lon, src);
+    const boxes = boxesAround(lat, lon, src, radiusMi);
     const found = new Map();
     const failures = [];
     let queries = 0;
@@ -1197,7 +1199,7 @@ async function fetchWaze(lat, lon, src, env) {
       const a = toApiAlert(raw, src);
       if (!(a.kind === "police" || a.kind === "traffic" || a.kind === "camera")) continue;
 
-      if (haversineMi(lat, lon, a.lat, a.lon) > RADIUS_MI + 0.01) continue;
+      if (haversineMi(lat, lon, a.lat, a.lon) > radiusMi + 0.01) continue;
 
       const maxAge = MAX_AGE_MS[a.kind] || MAX_AGE_MS.traffic;
       if (now - (a.t || now) > maxAge) continue;
@@ -2573,7 +2575,7 @@ function resetDriveSmarterAuth() {
   DS_AUTH.renewPromise = null;
 }
 
-async function fetchDriveSmarterAlerts(lat, lon, env) {
+async function fetchDriveSmarterAlerts(lat, lon, env, radiusMi = RADIUS_MI) {
   const budget = makeBudget();
   const cfg = driveSmarterConfig(env || {});
   if (!cfg.configured) {
@@ -2593,7 +2595,7 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
   alertsUrl.searchParams.set("lon", lon.toFixed(6));
   alertsUrl.searchParams.set("aid", aid);
   alertsUrl.searchParams.set("get_0_rep", "1");
-  alertsUrl.searchParams.set("rad", String(cfg.rad));
+  alertsUrl.searchParams.set("rad", String(Math.max(radiusMi > RADIUS_MI ? radiusMi : 0, cfg.rad)));
   alertsUrl.searchParams.set("deviceName", cfg.deviceName);
 
   const scoutsUrl = new URL(DRIVESMARTER_ALERTS_BASE + "/scouts");
@@ -2601,13 +2603,13 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
   scoutsUrl.searchParams.set("app_id", aid);
   scoutsUrl.searchParams.set("lat", lat.toFixed(6));
   scoutsUrl.searchParams.set("lon", lon.toFixed(6));
-  scoutsUrl.searchParams.set("rad", String(cfg.rad));
+  scoutsUrl.searchParams.set("rad", String(Math.max(radiusMi > RADIUS_MI ? radiusMi : 0, cfg.rad)));
   scoutsUrl.searchParams.set("deviceName", cfg.deviceName);
 
   const defenderUrl = new URL(DRIVESMARTER_ALERTS_BASE + "/defender");
   defenderUrl.searchParams.set("lat", lat.toFixed(5));
   defenderUrl.searchParams.set("lon", lon.toFixed(5));
-  defenderUrl.searchParams.set("rad", String(Math.max(5, cfg.rad)));
+  defenderUrl.searchParams.set("rad", String(Math.max(radiusMi, cfg.rad)));
   defenderUrl.searchParams.set("deviceName", cfg.deviceName);
 
   const results = await dsGetMany(
@@ -2651,7 +2653,7 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
     if (alert) mapped.push(alert);
   }
 
-  const deduped = dedupeDriveSmarter(mapped).filter((a) => haversineMi(lat, lon, a.lat, a.lon) <= RADIUS_MI + 0.01);
+  const deduped = dedupeDriveSmarter(mapped).filter((a) => haversineMi(lat, lon, a.lat, a.lon) <= radiusMi + 0.01);
   deduped.sort((a, b) => b.observedAt - a.observedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const liveTrimmed = deduped.slice(0, MAX_ALERTS);
 
@@ -2661,7 +2663,7 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
     for (const item of defenderItems) {
       for (const a of mapDriveSmarterDefender(item, now)) {
         if (seen.has(a.id)) continue;
-        if (haversineMi(lat, lon, a.lat, a.lon) > RADIUS_MI + 0.01) continue;
+        if (haversineMi(lat, lon, a.lat, a.lon) > radiusMi + 0.01) continue;
         seen.add(a.id);
         defenderMapped.push(a);
       }
@@ -2683,7 +2685,7 @@ async function fetchDriveSmarterAlerts(lat, lon, env) {
     mode: "snapshot",
     source: "drive-smarter",
     sourceLabel: "Drive Smarter community + Defender Database",
-    radiusMi: RADIUS_MI,
+    radiusMi,
     center: { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 },
   };
   const dropped = (deduped.length - liveTrimmed.length) + (defenderMapped.length - defenderTrimmed.length);
@@ -2782,6 +2784,7 @@ async function handleApi(request, env) {
   let lat;
   let lon;
   let src;
+  let radiusMi;
   if (request.method === "POST") {
     let body;
     try {
@@ -2792,10 +2795,12 @@ async function handleApi(request, env) {
     lat = Number(body.lat);
     lon = Number(body.lon);
     src = String(body.src || "");
+    radiusMi = Number(body.radiusMi);
   } else if (request.method === "GET") {
     lat = Number(url.searchParams.get("lat"));
     lon = Number(url.searchParams.get("lon"));
     src = url.searchParams.get("src") || "";
+    radiusMi = Number(url.searchParams.get("radiusMi"));
   } else {
     return json({ ok: false, error: "method_not_allowed" }, 405);
   }
@@ -2808,18 +2813,21 @@ async function handleApi(request, env) {
     return json({ ok: false, error: "bad_position" }, 400);
   }
 
+  radiusMi = radiusMi > RADIUS_MI ? Math.min(radiusMi, MAX_RADIUS_MI) : RADIUS_MI;
+  const wide = src === "wzsabre" || src === "trafficjson" || src === "drivesmarter";
+
   const started = Date.now();
   try {
     const data = src === "gmaps" ? await fetchGoogleTraffic(lat, lon)
       : src === "applemaps" ? await fetchAppleTraffic(lat, lon)
       : src === "leoflights" ? await fetchFlightAlerts(lat, lon)
-      : src === "drivesmarter" ? await fetchDriveSmarterAlerts(lat, lon, env)
+      : src === "drivesmarter" ? await fetchDriveSmarterAlerts(lat, lon, env, radiusMi)
       : src === "kaltrixcameras" ? await fetchKaltrixCameras(lat, lon)
-      : await fetchWaze(lat, lon, src, env);
+      : await fetchWaze(lat, lon, src, env, radiusMi);
     return json({
       ok: true,
       src,
-      radiusMi: RADIUS_MI,
+      radiusMi: wide ? radiusMi : RADIUS_MI,
       generated: Date.now(),
       tookMs: Date.now() - started,
       ...data,
