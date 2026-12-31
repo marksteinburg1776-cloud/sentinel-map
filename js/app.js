@@ -1579,6 +1579,18 @@
     return s === "front" || s === "rear" || s === "side" ? s : "none";
   }
 
+  function v1SearchText(note) {
+    const [what, detail] = String(note || "").split(":");
+    if (what === "no_permission") return "The Pi app needs Bluetooth permission";
+    if (what === "bluetooth_off") return "Bluetooth is off on the Pi, turning it on...";
+    if (what === "no_bluetooth") return "The Pi has no working Bluetooth";
+    if (what === "scan_error") return "Bluetooth search failed on the Pi (" + detail + ")";
+    if (what === "connecting") return "V1G2 found, connecting...";
+    if (what === "searching" && detail === "0") return "The Pi's Bluetooth sees no devices at all";
+    if (what === "searching" && detail) return "V1G2 not found (" + detail + " other Bluetooth devices nearby). Is it on, or connected to a phone?";
+    return "Looking for V1G2...";
+  }
+
   function v1ModeText(mode) {
     const m = Math.round(Number(mode) || 1);
     return m === 2 ? "LOGIC" : m === 3 ? "ADV LOGIC" : "ALL BOGEYS";
@@ -1704,7 +1716,7 @@
     if (!fresh || !top) {
       let line = "";
       if (stale) line = linkDown ? "Reconnecting to live feed..." : "";
-      else if (!st.connected) line = "Waiting for V1G2...";
+      else if (!st.connected) line = v1SearchText(st.note);
       else if (st.demo) line = "Simulator is running on the Pi";
       else line = v1ModeText(st.mode) + (vol ? " - " + vol : "");
       const subLine = line ? '<div class="v1-standby-sub">' + esc(line) + "</div>" : "";
@@ -1766,7 +1778,7 @@
   function v1ViewKey(st) {
     const threats = Array.isArray(st.threats) ? st.threats : [];
     return JSON.stringify([
-      !!st.connected, !!st.demo, !!st.muted, st.mode, st.voltage, st.bogey, threats.length,
+      !!st.connected, !!st.demo, st.note || "", !!st.muted, st.mode, st.voltage, st.bogey, threats.length,
       threats.slice(0, 5).map((t) => t && [t.b, t.f, t.fs, t.rs, t.d, t.p]),
     ]);
   }

@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Pi control</title>
+<style>
+  :root { --bg: #0b1118; --card: #111b26; --line: #22303f; --text: #e6edf5; --dim: #93a4b6; --blue: #38bdf8; --ok: #34d399; --warn: #fbbf24; --bad: #f87171; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, sans-serif; -webkit-tap-highlight-color: transparent; }
+  main { max-width: 760px; margin: 0 auto; padding: 18px 16px calc(40px + env(safe-area-inset-bottom)); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  h1 { font-size: 22px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  a { color: var(--blue); text-decoration: none; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; margin-bottom: 14px; }
+  .rows { display: grid; gap: 10px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 30px; }
+  .row > span:first-child { color: var(--dim); }
+  .row > span:last-child { text-align: right; font-weight: 600; overflow-wrap: anywhere; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .alert { font-size: 34px; font-weight: 800; letter-spacing: .01em; font-variant-numeric: tabular-nums; }
+  .sub { color: var(--dim); font-size: 14px; }
+  button { font: 650 16px system-ui; color: var(--text); background: #1a2838; border: 1px solid var(--line); border-radius: 12px; padding: 13px 14px; min-height: 48px; cursor: pointer; }
+  button:active { background: #22364b; }
+  button.on { background: var(--blue); border-color: var(--blue); color: #06121c; }
+  button.main { width: 100%; min-height: 64px; font-size: 22px; font-weight: 800; }
+  .seg { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; }
+  .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .switch { display: flex; align-items: center; justify-content: space-between; width: 100%; background: none; border: 0; border-radius: 10px; padding: 8px 2px; font-weight: 550; text-align: left; }
+  .switch:active { background: rgba(148, 180, 214, .06); }
+  .switch i { flex: none; width: 50px; height: 30px; border-radius: 30px; background: #2a394a; position: relative; transition: background .15s; }
+  .switch i::after { content: ""; position: absolute; left: 3px; top: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: transform .15s; }
+  .switch[aria-checked="true"] i { background: var(--blue); }
+  .switch[aria-checked="true"] i::after { transform: translateX(20px); }
+  .step { display: flex; align-items: center; gap: 10px; }
+  .step b { min-width: 24px; text-align: center; font-size: 20px; font-variant-numeric: tabular-nums; }
+  .step button { width: 52px; padding: 0; font-size: 22px; }
+  .device { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .device:first-child { border-top: 0; }
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+  fieldset:disabled { opacity: .45; }
+  #msg { position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); transform: translateX(-50%); max-width: calc(100vw - 32px); background: #e6edf5; color: #0b1118; font-weight: 650; padding: 12px 18px; border-radius: 12px; }
+  #msg[hidden], [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Pi control</h1><a href="../">Open the map</a></header>
+
+  <section class="card">
+    <h2>Status</h2>
+    <div class="rows">
+      <div class="row"><span>Pi</span><span id="sPi">Connecting...</span></div>
+      <div class="row"><span>V1</span><span id="sV1">-</span></div>
+      <div class="row"><span>Direct control</span><span id="sDirect">Connecting...</span></div>
+      <div class="row" id="rDetail" hidden><span>V1 details</span><span id="sDetail"></span></div>
+      <div class="row" id="rApp" hidden><span>App</span><span id="sApp"></span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Now</h2>
+    <div id="aMain" class="alert">-</div>
+    <div id="aSub" class="sub"></div>
+    <button id="mute" class="main" style="margin-top:14px" type="button" hidden>MUTE</button>
+  </section>
+
+  <p id="hint" class="sub" hidden>The settings below only work when this device is on the same Wi-Fi or hotspot as the Pi, so nobody else can change them.</p>
+
+  <fieldset id="controls" disabled>
+    <section class="card">
+      <h2>Find a V1</h2>
+      <div id="devices"></div>
+      <div class="two" style="margin-top:10px">
+        <button type="button" data-do="search">Search again</button>
+        <button type="button" data-do="choose">Use the closest V1</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>V1 settings</h2>
+      <div class="seg" id="modes">
+        <button type="button" data-mode="1">All Bogeys</button>
+        <button type="button" data-mode="2">Logic</button>
+        <button type="button" data-mode="3">Adv. Logic</button>
+      </div>
+      <div class="rows" style="margin-top:14px">
+        <div class="row" id="volMain"><span>Volume</span><span class="step"><button type="button" aria-label="Volume down">−</button><b>-</b><button type="button" aria-label="Volume up">+</button></span></div>
+        <div class="row" id="volMuted"><span>Muted volume</span><span class="step"><button type="button" aria-label="Muted volume down">−</button><b>-</b><button type="button" aria-label="Muted volume up">+</button></span></div>
+      </div>
+      <button type="button" class="switch" role="switch" data-sw="display"><span>V1 display</span><i></i></button>
+      <button type="button" class="switch" role="switch" data-sw="dark"><span>Keep the V1 dark until there's an alert</span><i></i></button>
+    </section>
+
+    <section class="card">
+      <h2>What the V1 detects</h2>
+      <button type="button" class="switch" role="switch" data-band="ka"><span>Ka band</span><i></i></button>
+      <button type="button" class="switch" role="switch" data-band="k"><span>K band</span><i></i></button>
+      <button type="button" class="switch" role="switch" data-band="x"><span>X band</span><i></i></button>
+      <button type="button" class="switch" role="switch" data-band="laser"><span>Laser</span><i></i></button>
+      <button type="button" class="switch" role="switch" data-band="rear"><span>Laser from behind</span><i></i></button>
+    </section>
+
+    <section class="card">
+      <h2>Pi app</h2>
+      <button type="button" class="switch" role="switch" data-sw="lockouts"><span>Learn and hide false K alerts</span><i></i></button>
+      <div class="two" style="margin-top:10px">
+        <button type="button" data-do="update">Check for update</button>
+        <button type="button" data-do="restart">Restart the app</button>
+      </div>
+    </section>
+  </fieldset>
+</main>
+<div id="msg" role="status" hidden></div>
+<script src="../js/config.js"></script>
+<script src="../js/v1local.js"></script>
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id), all = (q) => [...document.querySelectorAll(q)];
+  const conf = window.SENTINEL_CONFIG || {}, topic = String(conf.v1MqttTopic || ""), url = (conf.v1MqttUrls || [])[0];
+  const te = new TextEncoder(), td = new TextDecoder();
+  const NOTES = {
+    no_permission: "The app needs Bluetooth permission", bluetooth_off: "Bluetooth is off, turning it on", no_bluetooth: "No working Bluetooth on the Pi",
+    connecting: "Found, connecting", starting: "Starting", scan_error: "Bluetooth search failed",
+  };
+  let st = null, stAt = 0, info = null, infoAt = 0, link = null, socket = null, online = false, tries = 0, nextId = 1, pendingMute = null;
+  const waiting = new Map();
+
+  function say(text) {
+    $("msg").textContent = text;
+    $("msg").hidden = false;
+    clearTimeout(say.timer);
+    say.timer = setTimeout(() => { $("msg").hidden = true; }, 3500);
+  }
+
+  const str = (s) => { const b = te.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
+  const packet = (type, body) => {
+    const size = [];
+    let n = body.length;
+    do { let x = n % 128; n >>= 7; if (n) x |= 128; size.push(x); } while (n);
+    return new Uint8Array([type, ...size, ...body]);
+  };
+  const publish = (name, text) => {
+    if (!online) return false;
+    socket.send(packet(0x30, [...str(name), ...te.encode(text)]));
+    return true;
+  };
+
+  function connect() {
+    const ws = socket = new WebSocket(url, "mqtt");
+    let buffer = [], heard = Date.now();
+    ws.binaryType = "arraybuffer";
+    const ping = setInterval(() => {
+      if (Date.now() - heard > 12000) ws.close();
+      else if (online) ws.send(new Uint8Array([0xc0, 0]));
+    }, 4000);
+    ws.onopen = () => ws.send(packet(0x10, [0, 4, 77, 81, 84, 84, 4, 2, 0, 60, ...str("control-" + V1Local.newId().slice(0, 12))]));
+    ws.onclose = () => {
+      clearInterval(ping);
+      if (socket !== ws) return;
+      online = false;
+      setTimeout(connect, Math.min(8000, 600 * ++tries));
+    };
+    ws.onmessage = (ev) => {
+      heard = Date.now();
+      buffer = buffer.concat(Array.from(new Uint8Array(ev.data)));
+      for (;;) {
+        let size = 0, m = 1, p = 1, b;
+        do { if (p >= buffer.length) return; b = buffer[p++]; size += (b & 127) * m; m *= 128; } while (b & 128);
+        if (buffer.length < p + size) return;
+        const type = buffer[0], body = buffer.slice(p, p + size);
+        buffer = buffer.slice(p + size);
+        if ((type & 0xf0) === 0x20) {
+          online = true;
+          tries = 0;
+          ws.send(packet(0x82, [0, 1, ...str(topic), 0, ...str(link.inTopic), 0]));
+          link.kick();
+        } else if ((type & 0xf0) === 0x30) {
+          const n = 2 + (body[0] << 8 | body[1]), name = td.decode(new Uint8Array(body.slice(2, n))), text = td.decode(new Uint8Array(body.slice(n)));
+          if (name === link.inTopic) link.onSignal(text);
+          else if (name === topic) { try { gotState(JSON.parse(text), !!(type & 1)); } catch (e) {} }
+        }
+      }
+    };
+  }
+
+  function gotState(next, saved) {
+    if (st && !(Number(next.sentAt) >= Number(st.sentAt || 0)) && Date.now() - stAt < 3000) return;
+    st = next;
+    stAt = saved ? Math.min(Date.now(), Number(next.sentAt) || 0) : Date.now();
+    if (pendingMute && (!!st.muted === pendingMute.want || !(st.threats || []).length)) { clearTimeout(pendingMute.timer); pendingMute = null; }
+    draw();
+  }
+
+  function gotMessage(m) {
+    if (m.t === "s") gotState(m.st, false);
+    else if (m.t === "info") { info = m; infoAt = Date.now(); draw(); }
+    else if (m.t === "ack") {
+      const done = waiting.get(m.id);
+      waiting.delete(m.id);
+      if (done) clearTimeout(done);
+      say(m.text || (m.ok ? "Done" : "That didn't work"));
+    }
+  }
+
+  function send(what, extra) {
+    const id = nextId++;
+    if (!link.send({ t: "ctl", id, do: what, ...extra })) { say("Not connected to the Pi directly"); return false; }
+    waiting.set(id, setTimeout(() => { waiting.delete(id); say("The Pi didn't answer"); }, 7000));
+    return true;
+  }
+
+  const setText = (el, text, cls) => { if (el.textContent !== text) el.textContent = text; el.className = cls || ""; };
+  const setSwitch = (el, on) => { el.setAttribute("aria-checked", on ? "true" : "false"); };
+  const ago = (s) => s < 90 ? s + " s" : s < 5400 ? Math.round(s / 60) + " min" : s < 172800 ? Math.round(s / 3600) + " h" : Math.round(s / 86400) + " days";
+
+  function draw() {
+    const now = Date.now(), live = st && now - stAt < 6000, direct = link.isUp(), fresh = direct && info && now - infoAt < 4000;
+    if (live) setText($("sPi"), "Online", "ok");
+    else setText($("sPi"), st && stAt ? "Offline, last seen " + ago(Math.max(1, Math.round((now - stAt) / 1000))) + " ago" : online ? "Offline" : "Connecting...", st || online ? "bad" : "warn");
+    const [note, count] = String((fresh ? info.note : st && st.note) || "").split(":");
+    const connected = live && st.connected;
+    setText($("sV1"), !live ? "-" : connected ? "Connected" + (fresh && info.name ? " to " + info.name : "") :
+      NOTES[st.note && st.note.split(":")[0]] || (count ? "Searching, " + count + " other devices nearby" : "Searching"), !live ? "" : connected ? "ok" : "warn");
+    const reasons = { "no-answer": "The Pi isn't answering", blocked: "Blocked, not the same Wi-Fi?", lost: "Reconnecting", error: "Not supported here" };
+    setText($("sDirect"), direct ? "Connected" + (link.rtt ? ", " + link.rtt + " ms" : "") : !V1Local.supported ? "Not supported in this browser" : reasons[link.reason] || "Connecting...", direct ? "ok" : "warn");
+    $("controls").disabled = !fresh;
+    $("hint").hidden = !!fresh;
+    $("rDetail").hidden = $("rApp").hidden = !fresh;
+
+    const threats = connected ? st.threats || [] : [], top = threats[0];
+    $("aMain").textContent = !live ? "-" : !connected ? "No V1" : top ? (top.b === "Laser" ? "LASER" : top.b + " " + (top.f / 1000).toFixed(3)) : "All clear";
+    $("aSub").textContent = top ? [top.d, threats.length > 1 ? "+" + (threats.length - 1) + " more" : "", st.muted ? "muted" : ""].filter(Boolean).join(", ") : "";
+    $("mute").hidden = !top;
+    $("mute").textContent = pendingMute ? (pendingMute.want ? "MUTING" : "UNMUTING") : st && st.muted ? "UNMUTE" : "MUTE";
+    $("mute").classList.toggle("on", !!(st && st.muted));
+    if (!fresh) return;
+
+    setText($("sDetail"), [info.fw, info.volts ? info.volts + " V" : "", info.rssi != null ? "signal " + info.rssi + " dBm" : ""].filter(Boolean).join(", ") || "-");
+    setText($("sApp"), "Version " + info.version + ", running " + ago(info.uptime));
+    all("[data-mode]").forEach((b) => b.classList.toggle("on", connected && Number(b.dataset.mode) === info.mode));
+    [["volMain", "main"], ["volMuted", "muted"]].forEach(([id, key]) => {
+      $(id).querySelector("b").textContent = info.volume ? info.volume[key] : "-";
+      $(id).querySelectorAll("button").forEach((b) => { b.disabled = !info.volume; });
+    });
+    setSwitch(document.querySelector('[data-sw="display"]'), info.displayOn);
+    setSwitch(document.querySelector('[data-sw="dark"]'), info.dark);
+    setSwitch(document.querySelector('[data-sw="lockouts"]'), info.lockouts);
+    all("[data-band]").forEach((b) => { b.disabled = !(b.dataset.band in info.bands); setSwitch(b, info.bands[b.dataset.band]); });
+
+    const list = info.nearby || [], key = JSON.stringify([list, info.link]);
+    if (key === draw.key) return;
+    draw.key = key;
+    const box = $("devices");
+    box.textContent = "";
+    if (!list.length) box.textContent = "No Bluetooth devices seen yet.";
+    for (const d of list) {
+      const row = document.createElement("div"), label = document.createElement("span");
+      row.className = "device";
+      label.textContent = (d.name || "Unnamed device") + "  " + d.rssi + " dBm";
+      if (!d.v1) label.className = "sub";
+      row.append(label);
+      if (d.v1) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = "Connect";
+        b.onclick = () => send("choose", { address: d.address });
+        row.append(b);
+      }
+      box.append(row);
+    }
+  }
+
+  $("mute").onclick = () => {
+    if (pendingMute || !st) return;
+    const want = !st.muted, command = { cmd: "mute", action: "toggle", want: want ? "on" : "off", at: Date.now() };
+    if (!link.send({ t: "cmd", ...command }) && !publish(topic + "/cmd", JSON.stringify(command))) { say("Not connected"); return; }
+    pendingMute = { want, timer: setTimeout(() => { pendingMute = null; say("The V1 didn't confirm, try again"); draw(); }, 2000) };
+    draw();
+  };
+  all("[data-do]").forEach((b) => { b.onclick = () => send(b.dataset.do); });
+  all("[data-mode]").forEach((b) => { b.onclick = () => send("mode", { value: Number(b.dataset.mode) }); });
+  all("[data-sw]").forEach((b) => { b.onclick = () => send(b.dataset.sw, { on: b.getAttribute("aria-checked") !== "true" }); });
+  all("[data-band]").forEach((b) => {
+    b.onclick = () => {
+      const on = b.getAttribute("aria-checked") !== "true", name = b.querySelector("span").textContent;
+      if (!on && !confirm("Turn off " + name + "? The V1 will not warn you about it at all.")) return;
+      send("band", { band: b.dataset.band, on });
+    };
+  });
+  [["volMain", "main"], ["volMuted", "muted"]].forEach(([id, key]) => {
+    $(id).querySelectorAll("button").forEach((b, i) => {
+      b.onclick = () => {
+        const next = { main: info.volume.main, muted: info.volume.muted };
+        next[key] = Math.max(0, Math.min(9, next[key] + (i ? 1 : -1)));
+        if (send("volume", next)) { info.volume = next; draw(); }
+      };
+    });
+  });
+
+  link = V1Local.create({
+    role: "car", topic, publish, onMessage: gotMessage,
+    onChange: (l) => { if (l.state === "up") l.send({ t: "watch" }); draw(); },
+  });
+  connect();
+  setInterval(draw, 1000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) link.kick(); });
+})();
+</script>
+</body>
+</html>

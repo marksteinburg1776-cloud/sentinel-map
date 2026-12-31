@@ -696,6 +696,7 @@ body.has-banner .source-status { bottom: 84px; }
 .v1-mute-big.on { background: var(--v1); border-color: var(--v1); color: #0a0c10; }
 .v1-mute-big.pending { opacity: 0.75; border-style: dashed; }
 .local-status { margin-top: 8px; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
+.local-link { display: inline-block; margin-top: 10px; padding: 10px 0; color: #7dd3fc; font-weight: 650; text-decoration: none; }
 .v1-route { font-size: 10px; font-weight: 700; }
 .v1-debug {
   position: fixed; left: 50%; bottom: 3px; transform: translateX(-50%); white-space: nowrap;
