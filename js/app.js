@@ -31,6 +31,7 @@
   const OTHER_ALERT_MI = 1.5;
   const FLIGHT_ALERT_MI = 10;
   const REFRESH_MS = 30000;
+  const ALERT_KEEP_MS = 5 * 60000;
   const FLIGHT_REFRESH_MS = 60000;
   const STORE = "sentinel.v1.";
   const SOURCES = ["trafficjson", "wzsabre"];
@@ -920,6 +921,20 @@
     updateSourceStatus();
   }
 
+  function mergeScan(previous, incoming, center, now) {
+    const merged = new Map();
+    for (const a of Array.isArray(incoming) ? incoming : []) {
+      if (a && !merged.has(a.id)) merged.set(a.id, { ...a, scannedAt: now });
+    }
+    const reachKm = (loadRadiusMi() + 1) * 1.609344;
+    for (const a of previous) {
+      if (merged.has(a.id) || now - a.scannedAt > ALERT_KEEP_MS) continue;
+      if (hav(center.lat, center.lon, a.lat, a.lon) > reachKm) continue;
+      merged.set(a.id, a);
+    }
+    return Array.from(merged.values());
+  }
+
   async function loadFeed() {
     if (!S.pos) { updateLive(); return; }
     const center = { lat: S.pos.lat, lon: S.pos.lon };
@@ -966,7 +981,7 @@
       S.feed = {
         generated: Number(data.generated) || Date.now(),
         src,
-        alerts: Array.isArray(data.alerts) ? data.alerts : [],
+        alerts: mergeScan(S.feed && S.feed.src === src ? S.feed.alerts : [], data.alerts, center, Date.now()),
         total: Number(data.total) || 0,
         radiusMi: data.radiusMi || FETCH_RADIUS_MI,
         center,
