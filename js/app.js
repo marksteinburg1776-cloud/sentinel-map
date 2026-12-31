@@ -226,6 +226,7 @@
   let moveTimer = null;
   let v1Timer = null;
   let v1InFlight = false;
+  S.local = { on: localStorage.getItem(STORE + "local") === "1", code: localStorage.getItem(STORE + "local.code") || "" };
 
   const hav = (a, b, c, d) => {
     const R = 6371.0088;
@@ -1662,7 +1663,7 @@
       if (now - at > 120000) v1KaSpokenAt.delete(k);
     }
     const count = Math.max(1, Math.round(Number(st.bogey) || 0), threats.length, ka.length);
-    speakText(fresh.map((t) => v1KaSpeech(t, count)).join(" "));
+    speakUrgent(fresh.map((t) => v1KaSpeech(t, count)).join(" "));
   }
 
   function v1BarsHtml(value) {
@@ -1670,6 +1671,25 @@
     let html = '<span class="v1-bars">';
     for (let i = 1; i <= 8; i++) html += "<i" + (i <= n ? ' class="on"' : "") + "></i>";
     return html + "</span>";
+  }
+
+  function updateV1MuteButton() {
+    const muteBig = $("v1MuteBig");
+    if (!muteBig) return;
+    const cur = S.layers.v1 ? v1Current() : null;
+    const st = cur && cur.st;
+    const threats = st && Array.isArray(st.threats) ? st.threats : [];
+    const show = !!cur && !!cur.fresh && threats.length > 0;
+    muteBig.hidden = !show;
+    if (!show) return;
+    const label = v1MutePending
+      ? (v1MutePending.want ? "MUTING" : "UNMUTING")
+      : (st.muted ? "UNMUTE" : "MUTE");
+    if (muteBig.textContent !== label) muteBig.textContent = label;
+    muteBig.classList.toggle("on", !!st.muted);
+    muteBig.classList.toggle("pending", !!v1MutePending);
+    muteBig.dataset.band = v1BandKey(threats[0].b);
+    muteBig.setAttribute("aria-pressed", st.muted ? "true" : "false");
   }
 
   function updateV1Panel() {
@@ -1691,16 +1711,7 @@
     const top = threats[0] || null;
     const bandKey = top ? v1BandKey(top.b) : "none";
     const vol = Number(st.voltage) > 0 ? (Number(st.voltage) / 10).toFixed(1) + "V" : "";
-    if (muteBig) {
-      const showMute = fresh && threats.length > 0;
-      muteBig.hidden = !showMute;
-      if (showMute) {
-        muteBig.textContent = st.muted ? "UNMUTE" : "MUTE";
-        muteBig.classList.toggle("on", !!st.muted);
-        muteBig.dataset.band = bandKey;
-        muteBig.setAttribute("aria-pressed", st.muted ? "true" : "false");
-      }
-    }
+    updateV1MuteButton();
     let status = "LIVE";
     let statusCls = "live";
     if (st.demo && st.connected) { status = "DEMO"; statusCls = "warn"; }
@@ -1764,7 +1775,8 @@
     panel.dataset.dir = top ? v1DirKey(top.d) : "none";
     panel.innerHTML =
       '<div class="v1-head"><span class="v1-brand">V1G2</span>' +
-      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span></div>" +
+      '<span class="v1-status ' + statusCls + '"><i></i>' + status + "</span>" +
+      (v1Link && fresh ? '<span class="v1-route">' + (S.v1.direct ? "DIRECT" : "VIA INTERNET") + "</span>" : "") + "</div>" +
       body;
   }
 
@@ -1772,11 +1784,21 @@
     updateV1Panel();
   }
 
+  // Only what the panel actually shows. The Pi stamps every message with the
+  // time, so comparing whole messages rebuilt the panel on every heartbeat.
+  function v1ViewKey(st) {
+    const threats = Array.isArray(st.threats) ? st.threats : [];
+    return JSON.stringify([
+      !!st.connected, !!st.demo, !!st.muted, st.mode, st.voltage, st.bogey, threats.length,
+      threats.slice(0, 5).map((t) => t && [t.b, t.f, t.fs, t.rs, t.d, t.p]),
+    ]);
+  }
+
   function v1Refresh() {
     const cur = S.layers.v1 ? v1Current() : null;
     const linkDown = !!cur && cur.stale && v1MqttLinkDead();
     const key = cur
-      ? [cur.source, cur.stale ? "1" : "0", cur.fresh ? "1" : "0", linkDown ? "1" : "0", JSON.stringify(cur.st)].join("|")
+      ? [cur.source, cur.stale ? "1" : "0", cur.fresh ? "1" : "0", linkDown ? "1" : "0", S.v1.direct ? "d" : "", v1ViewKey(cur.st)].join("|")
       : "";
     if (key === S.v1.lastView) return;
     S.v1.lastView = key;
@@ -1785,10 +1807,11 @@
 
   // ------------------------------------------------- V1G2 MQTT subscriber ---
   // Minimal MQTT 3.1.1 client over a WebSocket: CONNECT, SUBSCRIBE (QoS 0),
-  // parse PUBLISH, and a PINGREQ every 20s. Reconnects across the fallback
+  // parse PUBLISH, and a PINGREQ every 2.5s. Reconnects across the fallback
   // brokers listed in config.js.
 
   let v1MqttWs = null;
+  let v1MqttOnline = false; // broker accepted us (CONNACK), so packets may be sent
   let v1MqttUrlIndex = 0;
   let v1MqttTries = 0;
   let v1MqttRetryTimer = null;
@@ -1848,11 +1871,84 @@
     }
   }
 
+  function v1MqttSubscribe(name) {
+    const ws = v1MqttWs;
+    if (!ws || ws.readyState !== 1 || !v1MqttOnline) return;
+    const topic = v1MqttUtf8(name);
+    const sb = new Uint8Array(2 + topic.length + 1);
+    sb[0] = 0; sb[1] = 1;
+    sb.set(topic, 2);
+    sb[sb.length - 1] = 0;
+    ws.send(v1MqttPacket(0x82, sb));
+  }
+
+  // A mute crosses the broker twice (command out, new state back) plus the V1's
+  // own reaction time, so the button shows "MUTING" straight away and settles
+  // when the V1 reports the change. The command is a toggle, so while one is
+  // pending further taps are ignored: a second tap would undo the first. For
+  // the same reason it is never re-sent automatically.
+  let v1MutePending = null;
+  const V1_MUTE_CONFIRM_MS = 2000;
+
   function v1SendMute() {
-    if (!V1_CMD_TOPIC) return false;
-    const ok = v1MqttPublish(V1_CMD_TOPIC, JSON.stringify({ cmd: "mute", action: "toggle", at: Date.now() }), false);
-    toast(ok ? "Mute command sent to V1G2." : "V1G2 link not ready - try again.");
-    return ok;
+    if (!V1_CMD_TOPIC || v1MutePending) return false;
+    const cur = v1Current();
+    if (!cur || !cur.st) return false;
+    const want = !cur.st.muted;
+    const at = Date.now();
+    // "want" lets the Pi set the state outright instead of toggling; a Pi
+    // that doesn't know the field just ignores it.
+    // One route only: both would reach the Pi as two toggles.
+    const command = { cmd: "mute", action: "toggle", want: want ? "on" : "off", at };
+    const ok = (v1Link && v1Link.send({ t: "cmd", ...command })) ||
+      v1MqttPublish(V1_CMD_TOPIC, JSON.stringify(command), false);
+    if (!ok) {
+      toast("V1G2 link not ready - try again.");
+      return false;
+    }
+    v1MutePending = {
+      want,
+      t0: performance.now(),
+      timer: setTimeout(() => {
+        v1MutePending = null;
+        v1Stats.muteMs = null;
+        updateV1MuteButton();
+        toast("V1G2 did not confirm - tap to try again.");
+      }, V1_MUTE_CONFIRM_MS),
+    };
+    updateV1MuteButton();
+    return true;
+  }
+
+  function v1SettleMute(st) {
+    if (!v1MutePending) return;
+    const ended = !Array.isArray(st.threats) || !st.threats.length;
+    if (!ended && !!st.muted !== v1MutePending.want) return;
+    if (!ended) v1Stats.muteMs = Math.round(performance.now() - v1MutePending.t0);
+    clearTimeout(v1MutePending.timer);
+    v1MutePending = null;
+    updateV1MuteButton();
+  }
+
+  // Link timings, shown on screen with ?v1debug=1. "broker" is the round trip
+  // to the MQTT broker, so one direction is about half of it.
+  const V1_DEBUG = URL_PARAMS.get("v1debug") === "1";
+  const v1Stats = { pingAt: 0, brokerMs: null, muteMs: undefined, frameGapMs: null, frameAt: 0 };
+
+  function v1ShowStats() {
+    if (!V1_DEBUG) return;
+    let el = $("v1Debug");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "v1Debug";
+      el.className = "v1-debug";
+      document.body.appendChild(el);
+    }
+    const ms = (v) => (v == null ? "--" : v + " ms");
+    el.textContent = "route " + (S.v1.direct ? "direct " + ms(v1Link && v1Link.rtt) : "internet") +
+      (v1Link && v1Link.reason ? " (" + v1Link.reason + ")" : "") + " | broker " + ms(v1Stats.brokerMs) +
+      " | Pi update gap " + ms(v1Stats.frameGapMs) +
+      " | last mute " + (v1Stats.muteMs === null ? "not confirmed" : ms(v1Stats.muteMs));
   }
 
   function scheduleV1MqttRetry() {
@@ -1897,9 +1993,19 @@
     v1MqttConnect();
   }
 
-  function v1OnMqttState(st, retained) {
+  function v1OnMqttState(st, retained, direct) {
     if (!st || typeof st !== "object") return;
     const now = Date.now();
+    if (direct) {
+      v1Direct.at = now;
+      v1Direct.sentAt = Number(st.sentAt) || 0;
+    } else if (now - v1Direct.at < V1_DIRECT_FRESH_MS && !(Number(st.sentAt) > v1Direct.sentAt)) {
+      // The same update already arrived over the direct link; this is the
+      // slower copy. If the direct link stalls, broker copies become the newer
+      // ones and are used straight away, so there's no gap while it's noticed.
+      return;
+    }
+    S.v1.direct = !!direct;
     let at = retained ? now - (V1_STALE_MS - V1_RETAINED_GRACE_MS) : now;
     // Only trust the Pi's clock for the retained snapshot delivered on
     // subscribe (approximate age); live publishes are timed on arrival so
@@ -1913,16 +2019,83 @@
       // when the clock was never set (a Pi without an RTC can report 2023).
       if (sent > 1700000000000 && sent < now + 60000) at = Math.min(now, sent);
     }
-    if (!S.v1.mqtt || JSON.stringify(S.v1.mqtt) !== JSON.stringify(st)) {
-      S.v1.mqtt = st;
-    }
+    S.v1.mqtt = st;
     S.v1.mqttAt = at;
+    // Draw first; voice and lockout learning (which writes to localStorage)
+    // must not hold up the alert.
+    if (!retained) v1SettleMute(st);
+    v1Refresh();
     if (!retained) {
       S.v1.mqttLive = st;
       S.v1.mqttLiveAt = now;
       lockoutObserve(st);
     }
     announceV1Ka(st, retained);
+    if (!retained) {
+      if (v1Stats.frameAt) v1Stats.frameGapMs = now - v1Stats.frameAt;
+      v1Stats.frameAt = now;
+      v1ShowStats();
+    }
+  }
+
+  // ------------------------------------------- direct link to the Pi ---
+  // Experimental and off by default. Runs alongside the broker connection,
+  // which stays subscribed the whole time as the fallback. See js/v1local.js.
+  const V1_DIRECT_FRESH_MS = 2500;
+  const v1Direct = { at: 0, sentAt: 0 };
+  let v1Link = null;
+
+  const V1_LINK_TEXT = {
+    "no-broker": "Waiting for the internet link to introduce the Pi.",
+    "no-answer": "The Pi isn't answering. Check the code, and that the Pi app supports the direct link.",
+    "blocked": "The Pi answered, but this Wi-Fi or browser blocks the direct route.",
+    "lost": "Direct link dropped, reconnecting.",
+    "error": "This browser couldn't start a direct link.",
+  };
+
+  function v1LinkStatus() {
+    const el = $("localStatus");
+    if (!el) return;
+    let text = "";
+    if (S.local.on) {
+      if (!window.V1Local || !V1Local.supported) text = "This browser doesn't support direct links. Using the internet route.";
+      else if (!v1Link) text = "Enter the " + V1Local.CODE_LENGTH + "-character code shown on the Pi.";
+      else if (v1Link.state === "up") {
+        text = "Connected directly" + (v1Link.path ? " over " + v1Link.path : "") + (v1Link.rtt ? ", " + v1Link.rtt + " ms round trip." : ".");
+      } else text = (V1_LINK_TEXT[v1Link.reason] || "Connecting...") + " Using the internet route.";
+    }
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  function v1LinkStart() {
+    if (v1Link) { v1Link.stop(); v1Link = null; }
+    v1Direct.at = 0;
+    S.v1.direct = false;
+    const lib = window.V1Local;
+    const code = lib ? lib.cleanCode(S.local.code) : "";
+    if (S.local.on && lib && lib.supported && V1_MQTT_TOPIC && code.length === lib.CODE_LENGTH) {
+      let wasUp = false;
+      v1Link = lib.create({
+        role: "car",
+        code,
+        topic: V1_MQTT_TOPIC,
+        publish: (topic, text) => v1MqttOnline && v1MqttPublish(topic, text, false),
+        onMessage: (m) => { if (m.t === "s") v1OnMqttState(m.st, false, true); },
+        onChange: (link) => {
+          v1LinkStatus();
+          v1ShowStats();
+          const up = link.state === "up";
+          if (up && !wasUp) {
+            lockoutPublishLockouts();
+            lockoutPublishPosition(true);
+          }
+          wasUp = up;
+        },
+      });
+      v1MqttSubscribe(v1Link.inTopic);
+      v1Link.kick();
+    }
+    v1LinkStatus();
     v1Refresh();
   }
 
@@ -2066,19 +2239,23 @@
       r: Math.round(u.r),
       hits: u.visits,
     }));
-    return v1MqttPublish(V1_LOCKOUT_TOPIC, JSON.stringify({ v: 1, at: Date.now(), lockouts: list }), true);
+    const registry = { v: 1, at: Date.now(), lockouts: list };
+    if (v1Link) v1Link.send({ t: "lockouts", ...registry });
+    return v1MqttPublish(V1_LOCKOUT_TOPIC, JSON.stringify(registry), true);
   }
 
   function lockoutPublishPosition(force) {
     if (!V1_POS_TOPIC || !S.pos) return false;
     const now = Date.now();
     if (!force && now - lockoutLastPosPub < LOCKOUT_POS_PUBLISH_MS) return false;
-    const payload = JSON.stringify({
+    const fix = {
       lat: Number(S.pos.lat.toFixed(6)),
       lon: Number(S.pos.lon.toFixed(6)),
       at: now,
-    });
-    if (!v1MqttPublish(V1_POS_TOPIC, payload, false)) return false;
+    };
+    // While the direct link is up the car's position stays off the broker.
+    if (!(v1Link && v1Link.send({ t: "pos", ...fix })) &&
+        !v1MqttPublish(V1_POS_TOPIC, JSON.stringify(fix), false)) return false;
     lockoutLastPosPub = now;
     return true;
   }
@@ -2096,7 +2273,10 @@
     }
     ws.binaryType = "arraybuffer";
     v1MqttWs = ws;
+    v1MqttOnline = false;
     v1MqttLastRx = 0;
+    v1Stats.pingAt = 0;
+    v1Stats.frameAt = 0;
     let buf = new Uint8Array(0);
     const clientId = "sentinelmap-" + Math.random().toString(36).slice(2, 10);
     let connectTimer = setTimeout(() => { if (v1MqttWs === ws) teardown(); }, 10000);
@@ -2168,12 +2348,12 @@
               if (v1MqttWs === ws && v1MqttLastData < probeStart) teardown();
             }, 10000);
           }
-          const topic = v1MqttUtf8(V1_MQTT_TOPIC);
-          const sb = new Uint8Array(2 + topic.length + 1);
-          sb[0] = 0; sb[1] = 1;
-          sb.set(topic, 2);
-          sb[sb.length - 1] = 0;
-          try { ws.send(v1MqttPacket(0x82, sb)); } catch (e) { teardown(); return; }
+          v1MqttOnline = true;
+          try {
+            v1MqttSubscribe(V1_MQTT_TOPIC);
+            if (v1Link) v1MqttSubscribe(v1Link.inTopic);
+          } catch (e) { teardown(); return; }
+          if (v1Link) v1Link.kick();
           // Push the retained lockout registry and live position once online.
           lockoutPublishLockouts();
           lockoutPublishPosition(true);
@@ -2182,14 +2362,25 @@
             if (v1MqttWs !== ws || ws.readyState !== 1) { teardown(); return; }
             // A dead half-open socket never delivers PINGRESP; if nothing has
             // arrived for a while, drop it and reconnect.
-            if (Date.now() - v1MqttLastRx > 12000) { teardown(); return; }
-            try { ws.send(new Uint8Array([0xc0, 0x00])); } catch (e) { teardown(); }
-          }, 5000);
+            if (v1MqttLinkDead()) { teardown(); return; }
+            try {
+              ws.send(new Uint8Array([0xc0, 0x00]));
+              if (!v1Stats.pingAt) v1Stats.pingAt = performance.now();
+            } catch (e) { teardown(); }
+          }, 2500);
+        } else if (type === 0xd0) {
+          if (v1Stats.pingAt) v1Stats.brokerMs = Math.round(performance.now() - v1Stats.pingAt);
+          v1Stats.pingAt = 0;
+          v1ShowStats();
         } else if (type === 0x30) {
           if (body.length < 2) continue;
           const tl = (body[0] << 8) | body[1];
           if (body.length < 2 + tl) continue;
           const topic = new TextDecoder().decode(body.subarray(2, 2 + tl));
+          if (v1Link && topic === v1Link.inTopic) {
+            v1Link.onSignal(new TextDecoder().decode(body.subarray(2 + tl)));
+            continue;
+          }
           if (topic !== V1_MQTT_TOPIC) continue;
           v1MqttLastData = Date.now();
           v1MqttSticky = true;
@@ -2257,6 +2448,7 @@
   function startV1Poll() {
     if (WORKER_URL) loadV1();
     startV1Mqtt();
+    v1LinkStart();
   }
 
   // Alert pill band filter: X band is hidden completely; K band only shows
@@ -2531,17 +2723,21 @@
       }
 
       const bounds = map.getBounds().pad(0.15);
+      const south = bounds.getSouth(), north = bounds.getNorth();
+      const west = bounds.getWest(), east = bounds.getEast();
       const center = map.getCenter();
       const pts = [];
       const alertPts = alertMarkers.map((m) => map.latLngToContainerPoint(m.getLatLng()));
+      // Runs over every US camera on each map move, and alerts wait behind it:
+      // plain number checks first, no Leaflet objects per camera.
       for (const c of cams) {
+        if (c[0] < south || c[0] > north || c[1] < west || c[1] > east) continue;
         const flags = c[2];
         const speed = !!(flags & 1);
         const red = !!(flags & 2);
         if (speed && !S.layers.speed) continue;
         if (red && !S.layers.red) continue;
         const lat = c[0], lon = c[1];
-        if (!bounds.contains([lat, lon])) continue;
         pts.push({ c, d: Math.abs(lat - center.lat) + Math.abs(lon - center.lng) });
       }
       pts.sort((a, b) => a.d - b.d);
@@ -3069,6 +3265,7 @@
     if (!text) return;
     const gen = ttsGen;
     ttsBusy = true;
+    ttsNowUrgent = !!ttsUrgentText && ttsUrgentText.replace(/\s+/g, " ").includes(text);
     const ok = await ttsPlayText(text);
     if (gen !== ttsGen) return;
     ttsBusy = false;
@@ -3081,6 +3278,25 @@
     for (const chunk of ttsChunks(text)) ttsQueue.push(chunk);
     while (ttsQueue.length > TTS_QUEUE_MAX) ttsQueue.shift();
     ttsPlayNext();
+  }
+
+  // Live Ka from the detector: say it now, dropping whatever map
+  // announcement is playing or queued rather than waiting behind it. Never
+  // cuts off another Ka callout: a tracked signal's frequency wanders, and
+  // each new reading would otherwise interrupt the one being spoken.
+  let ttsUrgentText = "";
+  let ttsNowUrgent = false;
+
+  function speakUrgent(text) {
+    if (!S.voice) return;
+    const speaking = ttsBusy || ("speechSynthesis" in window && speechSynthesis.speaking);
+    if (speaking && ttsNowUrgent) {
+      ttsQueue = []; // Only the newest reading is worth saying next.
+    } else {
+      ttsStop();
+    }
+    ttsUrgentText = text;
+    speakText(text);
   }
 
   function ttsStop() {
@@ -3358,7 +3574,12 @@
       if (!btn) return;
       e.preventDefault();
       e.stopPropagation();
-      v1SendMute();
+      // Touch and mouse already acted on pointerdown; detail 0 is a keyboard press.
+      if (e.detail === 0 || !window.PointerEvent) v1SendMute();
+    });
+    // Act the moment the finger lands instead of when it lifts.
+    $("v1MuteBig").addEventListener("pointerdown", (e) => {
+      if (e.isPrimary && e.button === 0) v1SendMute();
     });
 
     document.querySelectorAll("#sourceSeg button").forEach((b) => {
@@ -3374,6 +3595,20 @@
     $("tgRed").onchange = (e) => setLayer("red", e.target.checked);
     $("tgDS").onchange = (e) => setLayer("ds", e.target.checked);
     $("tgV1").onchange = (e) => setLayer("v1", e.target.checked);
+    $("tgLocal").checked = S.local.on;
+    $("localCode").value = S.local.code;
+    $("tgLocal").onchange = (e) => {
+      S.local.on = e.target.checked;
+      store("local", S.local.on ? "1" : "0");
+      v1LinkStart();
+    };
+    $("localCode").onchange = (e) => {
+      S.local.code = window.V1Local ? V1Local.cleanCode(e.target.value) : "";
+      e.target.value = S.local.code;
+      store("local.code", S.local.code);
+      v1LinkStart();
+    };
+    setInterval(v1LinkStatus, 1000);
     $("tgSound").onchange = (e) => { S.sound = e.target.checked; store("sound", S.sound ? "1" : "0"); if (S.sound) chime(); };
     $("tgVoice").onchange = (e) => {
       S.voice = e.target.checked;
@@ -3415,6 +3650,7 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) return;
       v1MqttKick();
+      if (v1Link) v1Link.kick();
       v1Refresh();
       if (!S.kx.ws) kxEnsureStarted();
       else kxSendSubscribe(true);

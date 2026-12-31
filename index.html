@@ -132,11 +132,19 @@
       <label class="toggle sound"><input type="checkbox" id="tgSound" checked><span class="dot sound"></span>Chime</label>
       <label class="toggle sound"><input type="checkbox" id="tgVoice" checked><span class="dot voice"></span>Voice</label>
     </div>
+
+    <div class="group">
+      <div class="group-title">Direct link to Pi (experimental)</div>
+      <label class="toggle"><input type="checkbox" id="tgLocal"><span class="dot v1"></span>Use local Wi-Fi when possible</label>
+      <input id="localCode" class="local-code" type="text" maxlength="16" placeholder="Pairing code from the Pi" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Pairing code">
+      <div id="localStatus" class="local-status" role="status"></div>
+    </div>
   </div>
 </section>
 
 <script src="assets/leaflet/leaflet.js"></script>
 <script src="js/config.js"></script>
+<script src="js/v1local.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>

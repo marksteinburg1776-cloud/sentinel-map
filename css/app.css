@@ -629,8 +629,7 @@ body.has-banner .source-status { bottom: 84px; }
   padding: 11px 13px 10px;
   border-radius: 16px;
   border: 1px solid rgba(var(--v1-rgb), 0.45);
-  background: linear-gradient(160deg, rgba(10, 16, 24, 0.94), rgba(8, 12, 18, 0.9));
-  backdrop-filter: blur(16px);
+  background: linear-gradient(160deg, rgba(10, 16, 24, 0.96), rgba(8, 12, 18, 0.94));
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
   color: var(--text);
 }
@@ -684,7 +683,6 @@ body.has-banner .source-status { bottom: 84px; }
   line-height: 1;
   text-transform: uppercase;
   box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55), 0 0 0 4px rgba(var(--v1-rgb), 0.12);
-  backdrop-filter: blur(14px);
   cursor: pointer;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
@@ -697,6 +695,20 @@ body.has-banner .source-status { bottom: 84px; }
 .v1-mute-big[data-band="laser"] { --v1: #c084fc; --v1-rgb: 192, 132, 252; }
 .v1-mute-big[data-band="ku"] { --v1: #38bdf8; --v1-rgb: 56, 189, 248; }
 .v1-mute-big.on { background: var(--v1); border-color: var(--v1); color: #0a0c10; }
+.v1-mute-big.pending { opacity: 0.75; border-style: dashed; }
+.local-code {
+  width: 100%; margin-top: 8px; padding: 11px 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: rgba(148, 180, 214, 0.07); color: var(--text);
+  font: 600 17px/1.2 monospace; letter-spacing: 0.1em; text-transform: uppercase;
+}
+.local-code::placeholder { font: 14px/1.2 inherit; letter-spacing: 0; text-transform: none; }
+.local-status { margin-top: 8px; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
+.v1-route { font-size: 10px; font-weight: 700; }
+.v1-debug {
+  position: fixed; left: 50%; bottom: 3px; transform: translateX(-50%); white-space: nowrap;
+  z-index: 950; padding: 4px 10px; border-radius: 8px;
+  background: rgba(0, 0, 0, 0.8); color: #fff; font: 12px/1.4 monospace; pointer-events: none;
+}
 .v1-mute-big:active { transform: translateX(-50%) scale(0.97); }
 .v1-main { display: flex; align-items: center; gap: 12px; min-height: 74px; }
 .v1-arrow {
