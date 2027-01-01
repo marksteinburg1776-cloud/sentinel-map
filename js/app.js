@@ -1918,7 +1918,7 @@
   }
 
   const V1_DEBUG = URL_PARAMS.get("v1debug") === "1";
-  const v1Stats = { pingAt: 0, brokerMs: null, muteMs: undefined, frameGapMs: null, frameAt: 0 };
+  const v1Stats = { pingAt: 0, brokerMs: null, muteMs: undefined, piMs: null, v1GapMs: null, screenMs: null };
 
   function v1ShowStats() {
     if (!V1_DEBUG) return;
@@ -1932,8 +1932,15 @@
     const ms = (v) => (v == null ? "--" : v + " ms");
     el.textContent = "route " + (S.v1.direct ? "direct " + ms(v1Link && v1Link.rtt) : "internet") +
       (v1Link && v1Link.reason ? " (" + v1Link.reason + ")" : "") + " | broker " + ms(v1Stats.brokerMs) +
-      " | Pi update gap " + ms(v1Stats.frameGapMs) +
+      " | V1 Bluetooth gap " + ms(v1Stats.v1GapMs) + " | Pi " + ms(v1Stats.piMs) + " | screen " + ms(v1Stats.screenMs) +
       " | last mute " + (v1Stats.muteMs === null ? "not confirmed" : ms(v1Stats.muteMs));
+  }
+
+  function v1TimeScreen(startedAt) {
+    requestAnimationFrame(() => setTimeout(() => {
+      v1Stats.screenMs = Math.round(performance.now() - startedAt);
+      v1ShowStats();
+    }, 0));
   }
 
   function scheduleV1MqttRetry() {
@@ -1987,8 +1994,11 @@
     }
     S.v1.mqtt = st;
     S.v1.mqttAt = at;
+    const startedAt = performance.now();
+    const before = S.v1.lastView;
     if (!retained) v1SettleMute(st);
     v1Refresh();
+    if (V1_DEBUG && !retained && S.v1.lastView !== before) v1TimeScreen(startedAt);
     if (!retained) {
       S.v1.mqttLive = st;
       S.v1.mqttLiveAt = now;
@@ -1996,8 +2006,7 @@
     }
     announceV1Ka(st, retained);
     if (!retained) {
-      if (v1Stats.frameAt) v1Stats.frameGapMs = now - v1Stats.frameAt;
-      v1Stats.frameAt = now;
+      if (st.lag != null) { v1Stats.piMs = Number(st.lag); v1Stats.v1GapMs = Number(st.gap); }
       v1ShowStats();
     }
   }
@@ -2228,7 +2237,6 @@
     v1MqttOnline = false;
     v1MqttLastRx = 0;
     v1Stats.pingAt = 0;
-    v1Stats.frameAt = 0;
     let buf = new Uint8Array(0);
     const clientId = "sentinelmap-" + Math.random().toString(36).slice(2, 10);
     let connectTimer = setTimeout(() => { if (v1MqttWs === ws) teardown(); }, 10000);
