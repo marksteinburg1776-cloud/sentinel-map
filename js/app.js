@@ -2962,7 +2962,7 @@
         const conf = Math.round(Number(a.confidence) || 0);
         el.querySelector(".thumbs").innerHTML = "<strong>Confidence " + conf + "%</strong>";
         const bits = [];
-        const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+        const n = Math.max(0, Math.round(Number(a.confirmations) || 0));
         bits.push(n + (n === 1 ? " confirmation" : " confirmations"));
         if (a.direction != null) bits.push("Heading " + Math.round(Number(a.direction)) + "°");
         el.querySelector(".street").textContent = "· " + bits.join(" · ");
@@ -2984,7 +2984,7 @@
           : "<strong>Police patrol</strong>";
         const bits = [];
         if (a.band) bits.push(a.band + " band");
-        const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+        const n = Math.max(0, Math.round(Number(a.confirmations) || 0));
         bits.push(n + (n === 1 ? " confirmation" : " confirmations"));
         el.querySelector(".street").textContent = "· " + bits.join(" · ");
       } else {
@@ -3120,7 +3120,7 @@
     const kind = a.kind === "laser" ? "Laser alert" : "Radar alert";
     const band = a.kind === "radar" && a.sub ? bandLabel(a) : "";
     const pct = Math.max(0, Math.round(Number(a.confidence) || 0));
-    const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+    const n = Math.max(0, Math.round(Number(a.confirmations) || 0));
     return kind + (band ? ", " + band : "") + ", " + distMi.toFixed(1) + " miles ahead, " +
       pct + "% confidence, " + n + (n === 1 ? " confirmation." : " confirmations.");
   }
@@ -3149,7 +3149,7 @@
     const kind = a.kind === "laser" ? "Laser alert" : "Radar alert";
     const band = a.kind === "radar" && a.sub ? bandLabel(a) : "";
     const pct = Math.max(0, Math.round(Number(a.confidence) || 0));
-    const n = Math.max(1, Math.round(Number(a.confirmations) || 1));
+    const n = Math.max(0, Math.round(Number(a.confirmations) || 0));
     return kind + (band ? ", " + band : "") + ", " + distMi.toFixed(1) + " miles ahead, " +
       pct + "% confidence, " + n + (n === 1 ? " confirmation." : " confirmations.");
   }

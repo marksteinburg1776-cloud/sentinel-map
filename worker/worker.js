@@ -2362,14 +2362,10 @@ function dsConfidence(item) {
   return 70;
 }
 
-function dsConfirmations(item, order) {
-  for (const key of order) {
-    const raw = item[key];
-    if (raw === undefined || raw === null || raw === "") continue;
-    const n = Number(raw);
-    if (Number.isFinite(n)) return Math.max(1, Math.min(9999, Math.round(n)));
-  }
-  return 1;
+// "thu" is the thumbs-up count. "rep" is no count: it is only ever 0 or 1, whatever the votes.
+function dsConfirmations(item) {
+  const n = Number(item.thu);
+  return Number.isFinite(n) ? Math.max(0, Math.min(9999, Math.round(n))) : 0;
 }
 
 function dsObservedAt(item) {
@@ -2410,7 +2406,7 @@ function mapDriveSmarterLive(item, now) {
     lat: Math.round(lat * 1e6) / 1e6,
     lon: Math.round(lon * 1e6) / 1e6,
     confidence: dsConfidence(item),
-    confirmations: dsConfirmations(item, ["rep", "thu"]),
+    confirmations: dsConfirmations(item),
     observedAt,
     expiresAt: Math.min(observedAt + ttl, now + 7 * 24 * 3600 * 1000),
     typeCode: code,
@@ -2439,7 +2435,7 @@ function mapDriveSmarterScout(item, now) {
     lat: Math.round(lat * 1e6) / 1e6,
     lon: Math.round(lon * 1e6) / 1e6,
     confidence: dsConfidence(item),
-    confirmations: dsConfirmations(item, ["thu", "rep"]),
+    confirmations: dsConfirmations(item),
     observedAt,
     expiresAt: Math.min(observedAt + ttl, now + 7 * 24 * 3600 * 1000),
     typeCode: 600,
