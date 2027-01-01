@@ -935,6 +935,59 @@
     return Array.from(merged.values());
   }
 
+  const SWEEP_NEAR = [[1, 1], [-1, -1], [1, -1], [-1, 1]].map(([x, y]) => [x * 2.5, y * 2.5]);
+  const SWEEP_FAR = [[0, 6.5], [0, -6.5], [6.5, 0], [-6.5, 0], [4.6, 4.6], [-4.6, -4.6], [4.6, -4.6], [-4.6, 4.6]];
+  const SWEEP_MOVED_MI = 1.5;
+  const sweep = { run: 0, busy: false, key: "", from: null, next: 0 };
+
+  async function sweepFeed() {
+    if (!WORKER_URL || !S.pos || !S.feed) return;
+    const src = S.source;
+    const key = src + "|" + loadRadiusMi();
+    if (sweep.busy && sweep.key === key) return;
+    const run = ++sweep.run;
+    const spots = loadRadiusMi() > FETCH_RADIUS_MI ? SWEEP_NEAR.concat(SWEEP_FAR) : SWEEP_NEAR;
+    const full = sweep.key !== key || !sweep.from ||
+      hav(sweep.from.lat, sweep.from.lon, S.pos.lat, S.pos.lon) / 1.609344 > SWEEP_MOVED_MI;
+    sweep.busy = true;
+    sweep.key = key;
+    if (full) {
+      sweep.from = { lat: S.pos.lat, lon: S.pos.lon };
+      sweep.next = 0;
+    }
+    let misses = 0;
+    for (let left = full ? spots.length : 2; left > 0 && misses < 3 && !document.hidden; left--) {
+      const [east, north] = spots[sweep.next++ % spots.length];
+      const lat = S.pos.lat + north / 69;
+      const lon = S.pos.lon + east / (69 * Math.max(0.2, Math.cos(S.pos.lat * Math.PI / 180)));
+      const ctrl = new AbortController();
+      const timeout = setTimeout(() => ctrl.abort(), 15000);
+      let data = null;
+      try {
+        const res = await fetch(WORKER_URL, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ lat, lon, src, radiusMi: FETCH_RADIUS_MI }),
+          cache: "no-store",
+          signal: ctrl.signal,
+        });
+        if (res.ok) data = await res.json();
+      } catch (e) {  } finally {
+        clearTimeout(timeout);
+      }
+      if (run !== sweep.run) return;
+      if (src !== S.source || !S.feed) break;
+      if (!data || !data.ok || !Array.isArray(data.alerts)) { misses++; continue; }
+      misses = 0;
+      const reachKm = loadRadiusMi() * 1.609344;
+      const found = data.alerts.filter((a) => a && hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= reachKm);
+      if (!found.length) continue;
+      S.feed.alerts = mergeScan(S.feed.alerts, found, S.pos, Date.now());
+      rebuildAll();
+    }
+    sweep.busy = false;
+  }
+
   async function loadFeed() {
     if (!S.pos) { updateLive(); return; }
     const center = { lat: S.pos.lat, lon: S.pos.lon };
@@ -994,6 +1047,7 @@
         feedRetryTimer = null;
       }
       feedRetryDelay = 0;
+      sweepFeed();
     } catch (e) {
       if (reqId !== activeRequest) return;
       S.errorCode = (e && e.code) || "network";
