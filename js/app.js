@@ -369,6 +369,7 @@
       scheduleCameraRefresh();
       scheduleAlertRefresh();
     });
+    map.on("zoomend", layoutPins);
     map.on("dragstart", () => { S.follow = false; });
 
     const youIcon = L.divIcon({ className: "", html: '<div class="you"></div>', iconSize: [24, 24], iconAnchor: [12, 12] });
@@ -420,7 +421,6 @@
     updateLocationCard();
     updatePills(true);
     updateCounts();
-    runCollision();
     lockoutObservePosition(lat, lon);
     lockoutPublishPosition(false);
     loadKaltrix(S.pos);
@@ -2562,7 +2562,7 @@
       cls += " def " + (a.pin === "red" ? "red" : a.pin === "air" ? "air" : a.pin === "hov" ? "hov" : "speed");
     }
     return L.divIcon({
-      className: "",
+      className: "pin-box",
       html: '<div class="pin ' + cls + '">' + (PIN_SVG[a.kind] || PIN_SVG.camera) + "</div>",
       iconSize: [30, 30],
       iconAnchor: [15, 15],
@@ -2592,18 +2592,16 @@
     return 4;
   }
 
-  const MARKER_LIMIT = 340;
+  const MARKER_LIMIT = 1500;
 
   function rebuildAlerts() {
     if (!alertLayer || !map) return;
     alertLayer.clearLayers();
     alertMarkers = [];
 
-    const bounds = map.getBounds().pad(0.2);
-    const center = map.getCenter();
+    const center = S.pos ? { lat: S.pos.lat, lng: S.pos.lon } : map.getCenter();
     const prio = kindRank;
     const cands = alertItems().filter((a) => {
-      if (!bounds.contains([a.lat, a.lon])) return false;
       if (!S.pos || a.kind === "flight") return true;
       return hav(S.pos.lat, S.pos.lon, a.lat, a.lon) <= loadRadiusMi() * 1.609344;
     });
@@ -2621,30 +2619,71 @@
       alertMarkers.push(m);
     }
     updateCounts();
-    runCollision();
+    layoutPins();
   }
 
-  function runCollision() {
+  function pinSize(zoom) {
+    if (zoom >= 13) return 30;
+    if (zoom >= 12) return 26;
+    if (zoom >= 11) return 22;
+    if (zoom >= 10) return 18;
+    return 14;
+  }
+
+  function layoutPins() {
     if (!map || !alertMarkers.length) return;
-    const bounds = map.getBounds().pad(0.05);
-    const priority = kindRank;
-    const visible = alertMarkers
-      .filter((m) => bounds.contains(m.getLatLng()))
-      .sort((a, b) => priority(a._item) - priority(b._item));
-    const kept = [];
-    for (const m of visible) {
-      const p = map.latLngToContainerPoint(m.getLatLng());
-      const clash = kept.some((k) => Math.abs(k.x - p.x) < 32 && Math.abs(k.y - p.y) < 32);
-      const icon = m.getElement();
-      if (icon) icon.style.visibility = clash ? "hidden" : "";
-      m._clash = clash;
-      if (!clash) kept.push(p);
-    }
-    for (const m of alertMarkers) {
-      if (!bounds.contains(m.getLatLng())) {
-        const icon = m.getElement();
-        if (icon) icon.style.visibility = "hidden";
+    const zoom = map.getZoom();
+    const full = pinSize(zoom);
+    const small = Math.max(11, Math.round(full * 0.62));
+    const cell = 32;
+    const grid = new Map();
+    const clearance = (x, y, size) => {
+      const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+      let best = Infinity;
+      for (let i = cx - 1; i <= cx + 1; i++) {
+        for (let j = cy - 1; j <= cy + 1; j++) {
+          for (const q of grid.get(i + ":" + j) || []) {
+            best = Math.min(best, Math.hypot(q.x - x, q.y - y) - (q.size + size) / 2);
+          }
+        }
       }
+      return best;
+    };
+    const ordered = alertMarkers.slice().sort((a, b) =>
+      kindRank(a._item) - kindRank(b._item) || (pillKey(a._item) < pillKey(b._item) ? -1 : 1));
+
+    for (const m of ordered) {
+      const p = map.project(m.getLatLng(), zoom);
+      let size = full, dx = 0, dy = 0;
+      if (clearance(p.x, p.y, full) < 0) {
+        size = small;
+        let best = clearance(p.x, p.y, small);
+        for (let ring = 1; ring <= 6 && best < 0; ring++) {
+          const dist = ring * small * 0.5;
+          const steps = 6 + ring * 2;
+          for (let k = 0; k < steps; k++) {
+            const ang = (k / steps) * Math.PI * 2;
+            const x = Math.cos(ang) * dist, y = Math.sin(ang) * dist;
+            const c = clearance(p.x + x, p.y + y, small);
+            if (c > best + 0.01) {
+              best = c;
+              dx = x;
+              dy = y;
+              if (best >= 0) break;
+            }
+          }
+        }
+      }
+      const x = p.x + dx, y = p.y + dy;
+      const key = Math.floor(x / cell) + ":" + Math.floor(y / cell);
+      if (!grid.has(key)) grid.set(key, []);
+      grid.get(key).push({ x, y, size });
+      const icon = m.getElement();
+      const pin = icon && icon.firstElementChild;
+      if (pin) {
+        pin.style.transform = "translate(" + dx.toFixed(1) + "px," + dy.toFixed(1) + "px) scale(" + (size / 30).toFixed(3) + ")";
+      }
+      m.setZIndexOffset((4 - kindRank(m._item)) * 10000);
     }
   }
 
@@ -2730,7 +2769,6 @@
       const west = bounds.getWest(), east = bounds.getEast();
       const center = map.getCenter();
       const pts = [];
-      const alertPts = alertMarkers.map((m) => map.latLngToContainerPoint(m.getLatLng()));
       for (const c of cams) {
         if (c[0] < south || c[0] > north || c[1] < west || c[1] > east) continue;
         const flags = c[2];
@@ -2742,15 +2780,18 @@
         pts.push({ c, d: Math.abs(lat - center.lat) + Math.abs(lon - center.lng) });
       }
       pts.sort((a, b) => a.d - b.d);
-      const limit = Math.min(pts.length, 600);
-      for (let i = 0; i < limit; i++) {
+      const taken = new Set();
+      const dot = map.getZoom() >= 12 ? 5 : map.getZoom() >= 9 ? 4 : 3;
+      for (let i = 0; i < pts.length; i++) {
         const { c } = pts[i];
         const p = map.latLngToContainerPoint([c[0], c[1]]);
-        if (alertPts.some((q) => Math.abs(q.x - p.x) < 22 && Math.abs(q.y - p.y) < 22)) continue;
+        const spot = Math.round(p.x / 3) + ":" + Math.round(p.y / 3) + ":" + (c[2] & 2);
+        if (taken.has(spot)) continue;
+        taken.add(spot);
         const col = cameraColor(c[2]);
         const cm = L.circleMarker([c[0], c[1]], {
           pane: "cams",
-          radius: 5,
+          radius: dot,
           weight: 1.5,
           color: col.color,
           fillColor: col.fillColor,

@@ -611,7 +611,8 @@ body.has-banner .source-status { bottom: 84px; }
   0% { transform: scale(0.7); opacity: 0.55; }
   100% { transform: scale(1.5); opacity: 0; }
 }
-.pin.hidden-pin { display: none; }
+.leaflet-marker-icon.pin-box { pointer-events: none; }
+.pin-box .pin { pointer-events: auto; cursor: pointer; }
 
 .dot.v1 { background: #f43f5e; }
 
